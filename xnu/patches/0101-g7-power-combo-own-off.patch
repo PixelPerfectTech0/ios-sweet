@@ -1,0 +1,70 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 832e6e9..a2343fc 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -23,15 +23,46 @@ extern int (*PE_halt_restart)(unsigned int type);   /* the G7 power-off hook (Sw
+  * Power off without the power manager: PEHaltRestart first waits for every driver to agree,
+  * which can stall on this port, so call the G7 hook directly.
+  */
++extern int sweet_spmi_pon_shutdown(void);
++struct sync_args;
++extern int sync(struct proc *p, struct sync_args *uap, int32_t *retval);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++static int32_t
++keys_smc(uint64_t fn, uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++/*
++ * G7 power off from the keys code itself: PMIC PS_HOLD action = shut down, the Qualcomm secure call that releases
++ * PS_HOLD (SCM_SVC_PWR / SCM_IO_DEASSERT_PS_HOLD, as LG msm-poweroff), the direct PS_HOLD write, PSCI SYSTEM_OFF.
++ * If the phone is still on, panic with every result so it can be read off the screen.
++ */
+ static void
+ keys_force_off(void)
+ {
+-	if (PE_halt_restart != NULL) {
+-		printf("SWEET KEYS: forcing power off through the G7 hook\n");
+-		(void)(*PE_halt_restart)(0);
++	printf("SWEET KEYS: powering off\n");
++	int pmic = sweet_spmi_pon_shutdown();
++	int32_t scm = keys_smc(0xC2000902ULL, 1, 0);
++	delay(200000);
++	vm_offset_t ps = ml_io_map(0x0c264000, 0x1000);
++	if (ps) {
++		*(volatile uint32_t *)ps = 0;
++		__asm__ volatile("dsb sy" ::: "memory");
+ 	}
+-	printf("SWEET KEYS: no power-off hook; trying PEHaltRestart\n");
+-	(void)PEHaltRestart(0);
++	delay(200000);
++	int32_t off = keys_smc(0x84000008ULL, 0, 0);
++	delay(200000);
++	panic("G7 keys power off failed: PMIC %d, PS_HOLD call %d, SYSTEM_OFF %d, PS_HOLD map %d, hook %d",
++	    pmic, scm, off, ps != 0, PE_halt_restart != NULL);
+ }
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+@@ -97,8 +128,11 @@ keys_off_thread(void *arg, wait_result_t result)
+ {
+ 	(void)arg;
+ 	(void)result;
+-	(void)reboot_kernel(RB_HALT, (char *)"power + volume held");
+-	printf("SWEET KEYS: clean shutdown returned\n");
++	printf("SWEET KEYS: syncing disks\n");
++	(void)sync(NULL, NULL, NULL);
++	delay(500000);
++	keys_forced = true;
++	keys_force_off();
+ }
+ 
+ static uint32_t
