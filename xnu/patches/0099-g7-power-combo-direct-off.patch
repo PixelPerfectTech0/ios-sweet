@@ -1,0 +1,54 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 2c37e98..832e6e9 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -17,6 +17,22 @@
+ 
+ extern int reboot_kernel(int, char *);
+ extern int PEHaltRestart(unsigned int type);   /* kPEHaltCPU = 0 */
++extern int (*PE_halt_restart)(unsigned int type);   /* the G7 power-off hook (SweetBattery) */
++
++/*
++ * Power off without the power manager: PEHaltRestart first waits for every driver to agree,
++ * which can stall on this port, so call the G7 hook directly.
++ */
++static void
++keys_force_off(void)
++{
++	if (PE_halt_restart != NULL) {
++		printf("SWEET KEYS: forcing power off through the G7 hook\n");
++		(void)(*PE_halt_restart)(0);
++	}
++	printf("SWEET KEYS: no power-off hook; trying PEHaltRestart\n");
++	(void)PEHaltRestart(0);
++}
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+@@ -183,7 +199,7 @@ keys_thread(void *arg, wait_result_t result)
+ 		    mach_absolute_time() - keys_combo_fired_at >= keys_force_abs) {
+ 			keys_forced = true;
+ 			printf("SWEET KEYS: clean shutdown stalled: forcing power off\n");
+-			(void)PEHaltRestart(0);
++			keys_force_off();
+ 		}
+ 		if (keys_off_enabled && state[0] && (state[1] || state[2])) {
+ 			uint64_t t = mach_absolute_time();
+@@ -199,7 +215,7 @@ keys_thread(void *arg, wait_result_t result)
+ 					thread_deallocate(off);
+ 				} else {
+ 					keys_forced = true;
+-					(void)PEHaltRestart(0);
++					keys_force_off();
+ 				}
+ 			}
+ 		} else {
+@@ -220,7 +236,7 @@ sweet_keys_init(void)
+ 	keys_started = true;
+ 	(void)PE_parse_boot_argn("sweetkeys_off", &keys_off_enabled, sizeof(keys_off_enabled));
+ 	nanoseconds_to_absolutetime(5ull * NSEC_PER_SEC, &keys_combo_abs);
+-	nanoseconds_to_absolutetime(20ull * NSEC_PER_SEC, &keys_force_abs);
++	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &keys_force_abs);
+ 	(void)PE_parse_boot_argn("sweetkeys", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+ 		printf("SWEET KEYS: disabled (sweetkeys=0)\n");
