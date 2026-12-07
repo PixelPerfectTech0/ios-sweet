@@ -1,0 +1,72 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 7322448..2c37e98 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -16,6 +16,7 @@
+ #include <mach/mach_time.h>
+ 
+ extern int reboot_kernel(int, char *);
++extern int PEHaltRestart(unsigned int type);   /* kPEHaltCPU = 0 */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+@@ -71,6 +72,18 @@ static int keys_sleep_chan;
+ static int keys_off_enabled = 1;
+ static uint64_t keys_combo_since, keys_combo_abs;
+ static bool keys_combo_fired;
++static uint64_t keys_combo_fired_at, keys_force_abs;
++static bool keys_forced;
++
++/* The clean shutdown, in its own thread so the keys thread can force the power off if it stalls. */
++static void
++keys_off_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	(void)reboot_kernel(RB_HALT, (char *)"power + volume held");
++	printf("SWEET KEYS: clean shutdown returned\n");
++}
+ 
+ static uint32_t
+ keys_rd(vm_offset_t base, uint32_t off)
+@@ -166,15 +179,28 @@ keys_thread(void *arg, wait_result_t result)
+ 				}
+ 			}
+ 		}
+-		if (keys_off_enabled && state[0] && state[2]) {
++		if (keys_combo_fired && !keys_forced &&
++		    mach_absolute_time() - keys_combo_fired_at >= keys_force_abs) {
++			keys_forced = true;
++			printf("SWEET KEYS: clean shutdown stalled: forcing power off\n");
++			(void)PEHaltRestart(0);
++		}
++		if (keys_off_enabled && state[0] && (state[1] || state[2])) {
+ 			uint64_t t = mach_absolute_time();
+ 			if (keys_combo_since == 0) {
+ 				keys_combo_since = t ? t : 1;
+-				printf("SWEET KEYS: power + volume down: hold 5 s to shut down\n");
++				printf("SWEET KEYS: power + volume: hold 5 s to shut down\n");
+ 			} else if (!keys_combo_fired && t - keys_combo_since >= keys_combo_abs) {
++				thread_t off;
+ 				keys_combo_fired = true;
+-				printf("SWEET KEYS: power + volume down held 5 s: shutting down\n");
+-				(void)reboot_kernel(RB_HALT, (char *)"power + volume down held");
++				keys_combo_fired_at = t;
++				printf("SWEET KEYS: power + volume held 5 s: shutting down\n");
++				if (kernel_thread_start(keys_off_thread, NULL, &off) == KERN_SUCCESS) {
++					thread_deallocate(off);
++				} else {
++					keys_forced = true;
++					(void)PEHaltRestart(0);
++				}
+ 			}
+ 		} else {
+ 			keys_combo_since = 0;
+@@ -194,6 +220,7 @@ sweet_keys_init(void)
+ 	keys_started = true;
+ 	(void)PE_parse_boot_argn("sweetkeys_off", &keys_off_enabled, sizeof(keys_off_enabled));
+ 	nanoseconds_to_absolutetime(5ull * NSEC_PER_SEC, &keys_combo_abs);
++	nanoseconds_to_absolutetime(20ull * NSEC_PER_SEC, &keys_force_abs);
+ 	(void)PE_parse_boot_argn("sweetkeys", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+ 		printf("SWEET KEYS: disabled (sweetkeys=0)\n");
