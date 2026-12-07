@@ -1,0 +1,95 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 7a32a23..45d557e 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -334,6 +334,8 @@ IOPlatformExpert::getPhysicalRangeAllocator(void)
+ }
+ 
+ int (*PE_halt_restart)(unsigned int type) = NULL;
++/* G7: set by SweetBattery with its PE_halt_restart hook; halt/restart then skips the power manager wait. */
++extern "C" { bool g7_skip_pm_halt = false; }
+ 
+ int
+ IOPlatformExpert::haltRestart(unsigned int type)
+@@ -1040,7 +1042,9 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
+ 			thread_call_enter1_delayed( shutdown_hang, (thread_call_param_t)(uintptr_t)timeout, deadline );
+ 		}
+ 
+-		pmRootDomain->handlePlatformHaltRestart(type);
++		if (!g7_skip_pm_halt) {
++			pmRootDomain->handlePlatformHaltRestart(type);
++		}
+ 		/* This notification should have few clients who all do
+ 		 *  their work synchronously.
+ 		 *
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index f471030..3fcab35 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -26,16 +26,17 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+  * that returns, drop PS_HOLD. Restart: IMEM restart reason "normal" (not fastboot), then PSCI SYSTEM_RESET.
+  * Panics and other types keep the old behaviour (return -1: the panic text stays on screen).
+  */
++extern "C" bool g7_skip_pm_halt;
+ #define G7_IMEM_RESTART_PA   0x146aa000u   /* qcom,msm-imem; restart_reason at +0x65c */
+ #define G7_PSHOLD_PA         0x0c264000u
+ static vm_offset_t g7_imem, g7_pshold;
+ 
+ static int32_t
+-g7_psci(uint64_t fn)
++g7_smc(uint64_t fn, uint64_t a1, uint64_t a2)
+ {
+ 	register uint64_t x0 __asm__("x0") = fn;
+-	register uint64_t x1 __asm__("x1") = 0;
+-	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
+ 	register uint64_t x3 __asm__("x3") = 0;
+ 	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
+ 	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+@@ -43,6 +44,12 @@ g7_psci(uint64_t fn)
+ 	return (int32_t)x0;
+ }
+ 
++static int32_t
++g7_psci(uint64_t fn)
++{
++	return g7_smc(fn, 0, 0);
++}
++
+ static int
+ g7_halt_restart(unsigned int type)
+ {
+@@ -53,14 +60,19 @@ g7_halt_restart(unsigned int type)
+ 			*(volatile uint32_t *)(g7_imem + 0x65c) = 0;
+ 		}
+ 		__asm__ volatile("dsb sy" ::: "memory");
+-		int32_t r = g7_psci(0x84000008ULL);   /* SYSTEM_OFF */
+-		printf("SWEET POWER: SYSTEM_OFF returned %d, dropping PS_HOLD\n", r);
++		/* SCM_SVC_PWR (9) / SCM_IO_DEASSERT_PS_HOLD (2): SIP fast SMC64 call, one value argument (0). */
++		int32_t scm = g7_smc(0xC2000902ULL, 1, 0);
++		printf("SWEET POWER: PS_HOLD release call returned %d\n", scm);
++		delay(200000);
+ 		if (g7_pshold) {
+ 			*(volatile uint32_t *)g7_pshold = 0;
++			__asm__ volatile("dsb sy" ::: "memory");
+ 		}
+-		for (;;) {
+-			__asm__ volatile("wfe");
+-		}
++		delay(200000);
++		int32_t r = g7_psci(0x84000008ULL);   /* SYSTEM_OFF */
++		delay(200000);
++		panic("G7 power off failed: PMIC %d, PS_HOLD call %d, SYSTEM_OFF %d, PS_HOLD map %d",
++		    pmic, scm, r, g7_pshold != 0);
+ 	}
+ 	if (type == kPERestartCPU) {
+ 		printf("SWEET POWER: restart\n");
+@@ -539,6 +551,7 @@ SweetBattery::start(IOService *provider)
+ 		g7_imem = ml_io_map(G7_IMEM_RESTART_PA, 0x1000);
+ 		g7_pshold = ml_io_map(G7_PSHOLD_PA, 0x1000);
+ 		PE_halt_restart = g7_halt_restart;
++		g7_skip_pm_halt = true;
+ 		IOLog("SWEET POWER: shut down and restart hooked\n");
+ 	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
