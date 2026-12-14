@@ -1,0 +1,493 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index c8acfaf..60637c1 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -75,7 +75,8 @@ extern void g7_perf_init(void);
+ #define UFS_BLOCK       4096u
+ #define BOUNCE_SIZE     (1u << 20)
+ #define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
+-#define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
++#define EXYNOS_PRDT_CHUNK UFS_BLOCK              /* Samsung host: PRDT_SET_SIZE(12), 4 KiB per entry */
++#define PRDT_MAX        (BOUNCE_SIZE / EXYNOS_PRDT_CHUNK)
+ #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
+ #define CMD_SPIN_NS     (50ull * NSEC_PER_USEC)
+ #define CMD_SLEEP_NS    (200ull * NSEC_PER_USEC)
+@@ -87,14 +88,24 @@ struct utrd {
+ 	uint32_t prdt;          /* [31:16] PRDT offset (DWORDs), [15:0] entries */
+ };
+ 
++struct ufs_prdt {
++	uint32_t addr_lo, addr_hi, rsvd, dbc;
++};
++
+ struct ucd {
+ 	uint8_t cmd[512];
+ 	uint8_t resp[512];
+-	struct {
+-		uint32_t addr_lo, addr_hi, rsvd, dbc;
+-	} prdt[PRDT_MAX];
++	struct ufs_prdt prdt[PRDT_MAX];
+ };
+ 
++/*
++ * The Samsung host uses the compact layout its bootloader uses: command UPIU
++ * at 0, response UPIU at 32 bytes, PRDT at 64 bytes (all inside struct ucd).
++ */
++#define EXYNOS_RESP_OFF 32u
++#define EXYNOS_PRDT_OFF 64u
++_Static_assert(EXYNOS_PRDT_OFF + PRDT_MAX * sizeof(struct ufs_prdt) <= sizeof(struct ucd), "ucd size");
++
+ /* Layout of the contiguous DMA allocation. */
+ #define DMA_UTRL        0x0000                  /* 1 KiB aligned */
+ #define DMA_UCD         0x1000                  /* 128 byte aligned */
+@@ -112,6 +123,9 @@ static struct {
+ 	bool writable;                          /* boot-arg ufsrw=1 */
+ 	bool cache;                             /* boot-arg ufscache=1 */
+ 	bool wait;                              /* boot-arg ufswait=1 */
++	bool exynos;                            /* Samsung (Pixel 8 zuma) host: compatible "samsung,exynos-ufs" */
++	vm_offset_t vs, unipro, pma, gpio;      /* Exynos: vendor HCI, UniPro, M-PHY, VCC GPIO bank */
++	uint32_t vcc_pin;
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
+@@ -159,6 +173,10 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	bzero(utrd, sizeof(*utrd));
+ 	bzero(ucd, sizeof(*ucd));
+ 
++	uint8_t *resp = su.exynos ? ucd->cmd + EXYNOS_RESP_OFF : ucd->resp;
++	struct ufs_prdt *prdt = su.exynos ? (struct ufs_prdt *)(void *)(ucd->cmd + EXYNOS_PRDT_OFF) : ucd->prdt;
++	uint32_t chunk_max = su.exynos ? EXYNOS_PRDT_CHUNK : PRDT_CHUNK;
++
+ 	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
+ 	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
+ 	ucd->cmd[2] = su.lun;
+@@ -174,16 +192,20 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
+ 	utrd->ucdba = (uint32_t)ucd_pa;
+ 	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
+-	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	if (su.exynos) {
++		utrd->resp = (EXYNOS_RESP_OFF / 4) << 16 | (32u / 4);
++	} else {
++		utrd->resp = (512u / 4) << 16 | (512u / 4);
++	}
+ 	if (len) {
+ 		uint32_t n = 0;
+-		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
+-			uint32_t chunk = MIN(PRDT_CHUNK, len - done);
+-			ucd->prdt[n].addr_lo = (uint32_t)(bounce_pa + done);
+-			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
+-			ucd->prdt[n].dbc = chunk - 1;
++		for (uint32_t done = 0; done < len; done += chunk_max, n++) {
++			uint32_t chunk = MIN(chunk_max, len - done);
++			prdt[n].addr_lo = (uint32_t)(bounce_pa + done);
++			prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
++			prdt[n].dbc = chunk - 1;
+ 		}
+-		utrd->prdt = (1024u / 4) << 16 | n;
++		utrd->prdt = (su.exynos ? EXYNOS_PRDT_OFF / 4 : 1024u / 4) << 16 | n;
+ 	}
+ 
+ 	if (su.cache) {
+@@ -251,9 +273,9 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	}
+ 
+ 	uint32_t ocs = utrd->dw2 & 0xff;
+-	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
++	if (ocs || resp[0] != 0x21 || resp[6] || resp[7]) {
+ 		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+-		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		    cdb[0], ocs, resp[0], resp[6], resp[7]);
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -356,6 +378,339 @@ ufs_find_partition(const char *want)
+ 	return ENOENT;
+ }
+ 
++/*
++ * Samsung (Exynos) UFS host on the Pixel 8 (Google Tensor G3 "zuma").
++ *
++ * Its bootloader switches the UFS device's power (VCC, a GPIO) off and leaves
++ * the UniPro link in hibernate, so nothing of its session can be reused. As
++ * Android does at every boot, start from scratch: VCC on, host software reset
++ * and configuration, device reset, HCE, the zuma M-PHY table, DME_LINKSTARTUP,
++ * the post-link table, then (after the request list is ours) NOP OUT and the
++ * fDeviceInit handshake. Sources: Google's kernel/google-modules/soc/gs
++ * drivers/ufs/ufs-exynos.c, zuma/ufs-cal-if.c, zuma/ufs-cal.h (init_cfg_evt0,
++ * post_init_cfg_evt0), ufs-vs-regs.h. Proven first in pixel8/shim/ufs.c.
++ */
++#define VS_TXPRDT_ENTRY_SIZE    0x00
++#define VS_RXPRDT_ENTRY_SIZE    0x04
++#define VS_1US_TO_CNT_VAL       0x0C
++#define VS_UTRL_NEXUS_TYPE      0x40
++#define VS_UTMRL_NEXUS_TYPE     0x44
++#define VS_SW_RST               0x50
++#define VS_DATA_REORDER         0x60
++#define VS_AXIDMA_BURST_LEN     0x6C
++#define VS_GPIO_OUT             0x70
++#define VS_V2P1_CTRL            0x8C
++#define VS_CLKSTOP_CTRL         0xB0
++#define VS_FORCE_HCS            0xB4
++#define VS_IOP_ACG_DISABLE      0x100
++#define UNIP_COMP_AXI_AUX_FIELD 0x040
++#define UNIP_PA_AVAILTXDATALENS 0x3080
++#define UNIP_PA_AVAILRXDATALENS 0x3100
++#define UNIP_PA_DBG_OPTION_SUITE_1 0x39A8
++#define UNIP_PA_DBG_OPTION_SUITE_2 0x39B4
++#define PMA_LANE                0x800u
++#define EXYNOS_NLANES           2u
++#define REG_UICCMD              0x90
++#define REG_UCMDARG1            0x94
++#define REG_UCMDARG2            0x98
++#define REG_UCMDARG3            0x9c
++#define HCS_UCRDY               (1u << 3)
++#define IS_UCCS                 (1u << 10)
++
++static inline uint32_t xrd(vm_offset_t a) { return *(volatile uint32_t *)a; }
++static inline void xwr(vm_offset_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
++
++/* Wait until (reg & mask) == want, up to ms milliseconds. */
++static bool
++xwait(vm_offset_t a, uint32_t mask, uint32_t want, unsigned ms)
++{
++	for (unsigned us = 0; us < ms * 1000u; us += 10) {
++		if ((xrd(a) & mask) == want) {
++			return true;
++		}
++		delay(10);
++	}
++	return (xrd(a) & mask) == want;
++}
++
++enum { PCS_COMN, PCS_RX, PCS_TX, PCS_RX_RND, PCS_TX_RND, PCS_RX_LR, PCS_TX_LR,
++	   UNI_STD, UNI_DBG_PRD, UNI_ADAPT, PMA_COMN, PMA_TRSV, PMA_CAL_WAIT, CFG_END };
++
++struct exynos_cfg {
++	uint16_t addr;
++	uint16_t val;
++	uint8_t lyr;
++};
++
++static const struct exynos_cfg exynos_init_cfg[] = {        /* zuma init_cfg_evt0 */
++	{0x0044, 0x00, UNI_DBG_PRD}, {0x2800, 0x40, PCS_COMN}, {0x2808, 0x22, PCS_COMN},
++	{0x2048, 0x00, PCS_RX_RND}, {0x22A8, 0x00, PCS_TX_RND}, {0x22A4, 0x02, PCS_TX},
++	{0x22AC, 0x00, PCS_TX_LR}, {0x2044, 0x00, PCS_RX}, {0x206C, 0x00, PCS_RX_LR},
++	{0x20BC, 0x79, PCS_RX}, {0x2210, 0x01, PCS_RX}, {0x2010, 0x01, PCS_TX},
++	{0x2094, 0xF6, PCS_RX}, {0x21FC, 0x00, PCS_TX}, {0x2800, 0x00, PCS_COMN},
++	{0x3178, 0x00, UNI_STD}, {0x5000, 0x00, UNI_STD}, {0x5004, 0x01, UNI_STD},
++	{0x6084, 0x01, UNI_STD}, {0x6080, 0x01, UNI_STD},
++	{0x140, 0x08, PMA_COMN}, {0x014, 0x19, PMA_COMN}, {0x02C, 0x44, PMA_COMN},
++	{0x030, 0xC4, PMA_COMN}, {0x034, 0xC3, PMA_COMN}, {0x03C, 0x88, PMA_COMN},
++	{0x058, 0x1A, PMA_COMN}, {0x064, 0x04, PMA_COMN}, {0x150, 0x88, PMA_COMN},
++	{0x19C, 0x4C, PMA_COMN}, {0x1A0, 0x4C, PMA_COMN},
++	{0x804, 0x44, PMA_TRSV}, {0x808, 0x44, PMA_TRSV}, {0x80C, 0x00, PMA_TRSV},
++	{0x810, 0x18, PMA_TRSV}, {0x814, 0xC0, PMA_TRSV}, {0x81C, 0x1C, PMA_TRSV},
++	{0xBB0, 0x8C, PMA_TRSV}, {0x9F0, 0xD0, PMA_TRSV}, {0xA20, 0xFA, PMA_TRSV},
++	{0xA24, 0x60, PMA_TRSV}, {0x8D0, 0x30, PMA_TRSV}, {0x8E4, 0x05, PMA_TRSV},
++	{0x8F4, 0x05, PMA_TRSV}, {0x934, 0x1A, PMA_TRSV}, {0x938, 0x12, PMA_TRSV},
++	{0x93C, 0x5E, PMA_TRSV}, {0x964, 0x2A, PMA_TRSV}, {0x980, 0x54, PMA_TRSV},
++	{0x998, 0x54, PMA_TRSV}, {0x9CC, 0x00, PMA_TRSV}, {0x9D0, 0x00, PMA_TRSV},
++	{0xAAC, 0x00, PMA_TRSV}, {0xAB0, 0x02, PMA_TRSV},
++	{0x140, 0x0C, PMA_COMN}, {0x140, 0x00, PMA_COMN}, {0xC74, 0x01, PMA_CAL_WAIT},
++	{0, 0, CFG_END},
++};
++
++static const struct exynos_cfg exynos_post_cfg[] = {        /* zuma post_init_cfg_evt0 */
++	{0x3348, 0x000, UNI_ADAPT}, {0x334C, 0x000, UNI_ADAPT}, {0x38A4, 0x001, UNI_STD},
++	{0x3290, 0x3E8, UNI_STD}, {0x38A4, 0x000, UNI_STD},
++	{0, 0, CFG_END},
++};
++
++static void
++exynos_set_pcs(unsigned sel, uint32_t off, uint32_t v)
++{
++	xwr(su.unipro + UNIP_COMP_AXI_AUX_FIELD, (0xFu << 24) | (sel & 0xffff));
++	xwr(su.unipro + off, v);
++	xwr(su.unipro + UNIP_COMP_AXI_AUX_FIELD, 0xFu << 24);
++}
++
++/* Every entry for every lane, as the CAL does. Returns failed calibration waits. */
++static unsigned
++exynos_apply(const struct exynos_cfg *c, uint32_t mclk_hz)
++{
++	uint32_t period_rnd = (1000000000u + mclk_hz / 2) / mclk_hz;
++	uint32_t period_18 = (uint32_t)(16ull * 1000 * 1000000 / mclk_hz);
++	uint32_t rx_lr = (uint32_t)((uint64_t)mclk_hz * 1000 / 1000000);     /* 1000 us */
++	uint32_t tx_lr = (uint32_t)((uint64_t)mclk_hz * 3200 / 1000000);     /* 3200 us */
++	unsigned fails = 0;
++
++	for (; c->lyr != CFG_END; c++) {
++		for (unsigned l = 0; l < EXYNOS_NLANES; l++) {
++			uint32_t v;
++			switch (c->lyr) {
++			case PCS_COMN: xwr(su.unipro + c->addr, c->val); break;
++			case PCS_RX: exynos_set_pcs(4 + l, c->addr, c->val); break;
++			case PCS_TX: exynos_set_pcs(l, c->addr, c->val); break;
++			case PCS_RX_RND: exynos_set_pcs(4 + l, c->addr, period_rnd); break;
++			case PCS_TX_RND: exynos_set_pcs(l, c->addr, period_rnd); break;
++			case PCS_RX_LR:
++				exynos_set_pcs(4 + l, c->addr, (rx_lr >> 16) & 0xff);
++				exynos_set_pcs(4 + l, c->addr + 4, (rx_lr >> 8) & 0xff);
++				exynos_set_pcs(4 + l, c->addr + 8, rx_lr & 0xff);
++				break;
++			case PCS_TX_LR:
++				exynos_set_pcs(l, c->addr, (tx_lr >> 16) & 0xff);
++				exynos_set_pcs(l, c->addr + 4, (tx_lr >> 8) & 0xff);
++				exynos_set_pcs(l, c->addr + 8, tx_lr & 0xff);
++				break;
++			case UNI_STD: xwr(su.unipro + c->addr, c->val); break;
++			case UNI_DBG_PRD: xwr(su.unipro + c->addr, period_18); break;
++			case UNI_ADAPT:
++				v = xrd(su.unipro + c->addr);
++				if (v & 0x80) {
++					if ((v & 0x7f) < 2) {
++						xwr(su.unipro + c->addr, 0x82);
++					}
++				} else if ((v + 1) % 4) {
++					while ((v + 1) % 4) {
++						v++;
++					}
++					xwr(su.unipro + c->addr, v);
++				}
++				break;
++			case PMA_COMN: xwr(su.pma + c->addr, c->val); break;
++			case PMA_TRSV: xwr(su.pma + c->addr + PMA_LANE * l, c->val); break;
++			case PMA_CAL_WAIT: {
++				bool ok = false;
++				for (int i = 0; i < 100 && !ok; i++) {
++					delay(40);
++					ok = (xrd(su.pma + c->addr + PMA_LANE * l) & c->val) == c->val;
++				}
++				fails += !ok;
++				break;
++			}
++			}
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	return fails;
++}
++
++static uint32_t
++exynos_uic(uint32_t cmd, unsigned ms)
++{
++	if (!xwait(su.regs + REG_HCS, HCS_UCRDY, HCS_UCRDY, 100)) {
++		return 0xff01;
++	}
++	ufs_wr(REG_IS, IS_UCCS);
++	ufs_wr(REG_UCMDARG1, 0);
++	ufs_wr(REG_UCMDARG2, 0);
++	ufs_wr(REG_UCMDARG3, 0);
++	ufs_wr(REG_UICCMD, cmd);
++	if (!xwait(su.regs + REG_IS, IS_UCCS, IS_UCCS, ms)) {
++		return 0xff02;
++	}
++	ufs_wr(REG_IS, IS_UCCS);
++	return ufs_rd(REG_UCMDARG2) & 0xff;
++}
++
++static int
++exynos_bring_up(void)
++{
++	/* The device's VCC: GPIO output, high (DT fixedregulator "ufs-vcc"). */
++	uint32_t con = xrd(su.gpio), dat = xrd(su.gpio + 4);
++	uint32_t want_con = (con & ~(0xfu << (4 * su.vcc_pin))) | (1u << (4 * su.vcc_pin));
++	if (con != want_con || !(dat & (1u << su.vcc_pin))) {
++		xwr(su.gpio + 4, dat | (1u << su.vcc_pin));
++		xwr(su.gpio, want_con);
++		delay(20000);
++	}
++
++	uint32_t mclk_mhz = xrd(su.vs + VS_1US_TO_CNT_VAL) & 0x3ff;
++	if (!mclk_mhz) {
++		printf("SWEET UFS: exynos: no UniPro clock value left by the bootloader\n");
++		return ENXIO;
++	}
++	uint32_t mclk_hz = mclk_mhz * 1000000u;
++
++	ufs_wr(REG_HCE, 0);
++	(void)xwait(su.regs + REG_HCE, 1, 0, 10);
++	xwr(su.vs + VS_SW_RST, 3);
++	(void)xwait(su.vs + VS_SW_RST, 3, 0, 10);
++	xwr(su.vs + VS_FORCE_HCS, xrd(su.vs + VS_FORCE_HCS) & ~(1u << 4));
++	xwr(su.vs + VS_V2P1_CTRL, xrd(su.vs + VS_V2P1_CTRL) | (1u << 16));
++	xwr(su.vs + VS_1US_TO_CNT_VAL, mclk_mhz);
++	xwr(su.vs + VS_DATA_REORDER, 0xA);
++	xwr(su.vs + VS_TXPRDT_ENTRY_SIZE, (1u << 31) | 12);
++	xwr(su.vs + VS_RXPRDT_ENTRY_SIZE, 12);
++	xwr(su.vs + VS_UTRL_NEXUS_TYPE, 0xffffffff);
++	xwr(su.vs + VS_UTMRL_NEXUS_TYPE, 0xffffffff);
++	xwr(su.vs + VS_AXIDMA_BURST_LEN, (1u << 31) | (3u << 27) | 3);
++	xwr(su.vs + VS_IOP_ACG_DISABLE, xrd(su.vs + VS_IOP_ACG_DISABLE) & ~1u);
++	xwr(su.unipro + UNIP_PA_DBG_OPTION_SUITE_1, 0x90913C1C);
++	xwr(su.unipro + UNIP_PA_DBG_OPTION_SUITE_2, 0xE01C115F);
++
++	xwr(su.vs + VS_GPIO_OUT, 0);            /* device reset */
++	delay(5);
++	xwr(su.vs + VS_GPIO_OUT, 1);
++
++	ufs_wr(REG_HCE, 1);
++	if (!xwait(su.regs + REG_HCE, 1, 1, 100)) {
++		printf("SWEET UFS: exynos: host enable failed\n");
++		return EIO;
++	}
++	xwr(su.vs + VS_FORCE_HCS, xrd(su.vs + VS_FORCE_HCS) | 0xDE0);
++	xwr(su.vs + VS_CLKSTOP_CTRL, xrd(su.vs + VS_CLKSTOP_CTRL) & ~0x17u);
++
++	xwr(su.unipro + UNIP_PA_DBG_OPTION_SUITE_1, 0x90913C1C);
++	xwr(su.unipro + UNIP_PA_DBG_OPTION_SUITE_2, 0xE01C115F);
++	unsigned calfail = exynos_apply(exynos_init_cfg, mclk_hz);
++
++	uint32_t r = 0xffff;
++	int tries;
++	for (tries = 0; tries < 3; tries++) {
++		r = exynos_uic(0x16 /* DME_LINKSTARTUP */, 500);
++		if (!r && xwait(su.regs + REG_HCS, HCS_DP, HCS_DP, 100)) {
++			break;
++		}
++	}
++	if (r || !(ufs_rd(REG_HCS) & HCS_DP)) {
++		printf("SWEET UFS: exynos: link start-up failed (rc 0x%x hcs 0x%x is 0x%x, %u cal waits failed)\n",
++		    r, ufs_rd(REG_HCS), ufs_rd(REG_IS), calfail);
++		return EIO;
++	}
++	exynos_apply(exynos_post_cfg, mclk_hz);
++	if (!xwait(su.regs + REG_HCS, HCS_UTRLRDY, HCS_UTRLRDY, 100)) {
++		printf("SWEET UFS: exynos: request list not ready (hcs 0x%x)\n", ufs_rd(REG_HCS));
++		return EIO;
++	}
++	printf("SWEET UFS: exynos: link up (%u MHz, lanes tx %u rx %u)\n", mclk_mhz,
++	    xrd(su.unipro + UNIP_PA_AVAILTXDATALENS), xrd(su.unipro + UNIP_PA_AVAILRXDATALENS));
++	return 0;
++}
++
++/*
++ * One device-management UPIU (NOP OUT, or QUERY REQUEST for a flag) in slot 0,
++ * no data. Returns the response UPIU's byte 0 (transaction code) | flag value << 8,
++ * or a negative errno.
++ */
++static int
++exynos_devcmd(uint8_t type, uint8_t function, uint8_t opcode, uint8_t idn)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++	uint8_t *resp = ucd->cmd + EXYNOS_RESP_OFF;
++
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++	ucd->cmd[0] = type;
++	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[5] = function;
++	ucd->cmd[12] = opcode;
++	ucd->cmd[13] = idn;
++	utrd->dw0 = (1u << 28) | (1u << 24);
++	utrd->dw2 = 0x0f;
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (EXYNOS_RESP_OFF / 4) << 16 | (32u / 4);
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	__builtin_arm_dsb(0xf);
++
++	/* Samsung host: nexus type bit 0 for a device-management request. */
++	xwr(su.vs + VS_UTRL_NEXUS_TYPE, xrd(su.vs + VS_UTRL_NEXUS_TYPE) & ~1u);
++	ufs_wr(REG_UTRLDBR, 1);
++	bool done = xwait(su.regs + REG_UTRLDBR, 1, 0, 1000);
++	xwr(su.vs + VS_UTRL_NEXUS_TYPE, xrd(su.vs + VS_UTRL_NEXUS_TYPE) | 1u);
++	if (!done) {
++		ufs_wr(REG_UTRLCLR, ~1u);
++		return -ETIMEDOUT;
++	}
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	if (utrd->dw2 & 0xff) {
++		return -EIO;
++	}
++	if (type == 0x16 && resp[6]) {        /* query response code */
++		return -EIO;
++	}
++	return resp[0] | (resp[23] & 1) << 8;
++}
++
++/* NOP OUT, then the UFS start-up handshake: set fDeviceInit, wait until the device clears it. */
++static int
++exynos_device_init(void)
++{
++	int r = exynos_devcmd(0x00, 0, 0, 0);                   /* NOP OUT */
++	if (r < 0 || (r & 0xff) != 0x20) {
++		printf("SWEET UFS: exynos: no NOP IN from the device (%d)\n", r);
++		return EIO;
++	}
++	r = exynos_devcmd(0x16, 0x81, 0x06, 0x01);              /* SET FLAG fDeviceInit */
++	if (r < 0) {
++		printf("SWEET UFS: exynos: set fDeviceInit failed (%d)\n", r);
++		return EIO;
++	}
++	for (int i = 0; i < 200; i++) {                         /* up to ~2 s */
++		delay(10000);
++		r = exynos_devcmd(0x16, 0x01, 0x05, 0x01);      /* READ FLAG fDeviceInit */
++		if (r >= 0 && !(r >> 8)) {
++			return 0;
++		}
++	}
++	printf("SWEET UFS: exynos: device init did not finish (%d)\n", r);
++	return EIO;
++}
++
+ static int
+ ufs_take_over_host(void)
+ {
+@@ -611,6 +966,34 @@ sweet_ufs_init(void)
+ 	su.wait = (wait == 1);
+ 
+ 	su.regs = ml_io_map(reg[0], reg[1]);
++
++	/* Samsung (Pixel 8) host: the vendor blocks and the device's VCC GPIO come from the ADT node. */
++	char const *compat = NULL;
++	unsigned int csize = 0;
++	if (SecureDTGetProperty(node, "compatible", (void const **)&compat, &csize) == kSuccess &&
++	    csize >= 18 && strncmp(compat, "samsung,exynos-ufs", 18) == 0) {
++		uintptr_t const *r2 = NULL;
++		unsigned int s2 = 0;
++		uint32_t const *pin = NULL;
++		unsigned int s3 = 0;
++		if (SecureDTGetProperty(node, "exynos-regs", (void const **)&r2, &s2) != kSuccess ||
++		    s2 < 8 * sizeof(uintptr_t) ||
++		    SecureDTGetProperty(node, "vcc-gpio-pin", (void const **)&pin, &s3) != kSuccess ||
++		    s3 < sizeof(uint32_t)) {
++			printf("SWEET UFS: exynos node without exynos-regs / vcc-gpio-pin\n");
++			return ENXIO;
++		}
++		/* exynos-regs = <vendor-hci size unipro size m-phy size vcc-gpio-bank size> */
++		su.exynos = true;
++		/* The vendor HCI (0x13201100) is not page aligned: reach it inside the main mapping when it lies there. */
++		su.vs = (r2[0] >= reg[0] && r2[0] + r2[1] <= reg[0] + reg[1]) ?
++		    su.regs + (r2[0] - reg[0]) : ml_io_map(r2[0], r2[1]);
++		su.unipro = ml_io_map(r2[2], r2[3]);
++		su.pma = ml_io_map(r2[4], r2[5]);
++		su.gpio = ml_io_map(r2[6], r2[7]);
++		su.vcc_pin = *pin;
++		su.cache = false;               /* the Exynos path syncs whole descriptors */
++	}
+ 	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SWEET UFS: no contiguous DMA memory\n");
+@@ -625,7 +1008,13 @@ sweet_ufs_init(void)
+ 	su.secsize = DEV_BSIZE;
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+-	error = ufs_take_over_host();
++	error = su.exynos ? exynos_bring_up() : 0;
++	if (!error) {
++		error = ufs_take_over_host();
++	}
++	if (!error && su.exynos) {
++		error = exynos_device_init();
++	}
+ 	if (!error) {
+ 		static const uint8_t tur[6] = { 0x00 };
+ 		/* The first command after the bootloader may report a unit attention. */
