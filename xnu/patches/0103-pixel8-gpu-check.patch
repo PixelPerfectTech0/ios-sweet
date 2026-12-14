@@ -1,0 +1,387 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4cf8c43..864119c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_g7touch.c			standard
++bsd/dev/pixel8_gpucheck.c		standard
+ bsd/dev/g7_gpu.c			standard
+ bsd/dev/g7_perf.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/pixel8_gpucheck.c b/bsd/dev/pixel8_gpucheck.c
+new file mode 100644
+index 0000000..b2ae837
+--- /dev/null
++++ b/bsd/dev/pixel8_gpucheck.c
+@@ -0,0 +1,253 @@
++/*
++ * Pixel 8: GPU / Metal check, written for this port.
++ *
++ * Answers "does Metal work, and if not, why?" without any tools on the phone:
++ *  - every IOKit lookup of a GPU-like class (names containing Accelerat, AGX,
++ *    GPU or Metal) is counted, with the class, how many matches IOKit found
++ *    and the process that asked; the first time each class is asked for it is
++ *    printed as "GPUCHK: <process> looks for <class>: <n> found";
++ *  - surfaces created and frames sent to the screen are counted: frames with
++ *    no GPU driver mean CoreAnimation is drawing on the CPU;
++ *  - crashes are kept (the last 4), marked when the process had asked for a GPU.
++ * With boot-arg p8gpucheck=1 the summary is drawn on top of every frame
++ * (bottom of the screen), so a photo or the webcam shows it. Without it only
++ * the log lines are printed (every 600 frames and on each crash).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <pexpert/pexpert.h>
++
++extern unsigned char iso_font[256 * 16];
++
++#define P8GC_CLASSES	8
++#define P8GC_CRASHES	4
++
++struct p8gc_class {
++	volatile uint32_t used;
++	char name[40];
++	char asker[24];
++	uint32_t asks;
++	uint32_t found;		/* largest match count seen */
++};
++
++static struct p8gc_class p8gc_cls[P8GC_CLASSES];
++static uint32_t p8gc_surfaces, p8gc_frames;
++static struct {
++	char name[24];
++	int sig;
++	int gpu;
++} p8gc_crash_log[P8GC_CRASHES];
++static uint32_t p8gc_ncrash;
++static char p8gc_gpu_procs[8][24];	/* processes that asked for a GPU */
++static int p8gc_overlay_on = -1;
++
++void p8gc_lookup(const char *cls, unsigned found);
++int p8gc_wants(const char *cls);
++void p8gc_surface(void);
++void p8gc_crash(const char *name, int sig);
++void p8gc_overlay(uintptr_t pixels, uint32_t stride, uint32_t w, uint32_t h);
++static void p8gc_report(void);
++
++static int
++p8gc_contains(const char *s, const char *t)
++{
++	size_t n = strlen(t);
++	for (; *s; s++) {
++		if (strncmp(s, t, n) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++p8gc_gpu_like(const char *c)
++{
++	return p8gc_contains(c, "Accelerat") || p8gc_contains(c, "AGX") ||
++	       p8gc_contains(c, "GPU") || p8gc_contains(c, "Metal");
++}
++
++int
++p8gc_wants(const char *cls)
++{
++	return cls != NULL && p8gc_gpu_like(cls);
++}
++
++static void
++p8gc_note_proc(const char *name)
++{
++	for (int i = 0; i < 8; i++) {
++		if (strncmp(p8gc_gpu_procs[i], name, sizeof(p8gc_gpu_procs[i])) == 0) {
++			return;
++		}
++		if (p8gc_gpu_procs[i][0] == 0) {
++			strlcpy(p8gc_gpu_procs[i], name, sizeof(p8gc_gpu_procs[i]));
++			return;
++		}
++	}
++}
++
++void
++p8gc_lookup(const char *cls, unsigned found)
++{
++	char me[24];
++	if (cls == NULL || !p8gc_gpu_like(cls)) {
++		return;
++	}
++	proc_selfname(me, sizeof(me));
++	p8gc_note_proc(me);
++	for (int i = 0; i < P8GC_CLASSES; i++) {
++		struct p8gc_class *c = &p8gc_cls[i];
++		if (c->used == 2 && strncmp(c->name, cls, sizeof(c->name) - 1) == 0) {
++			__atomic_fetch_add(&c->asks, 1, __ATOMIC_RELAXED);
++			if (found > c->found) {
++				c->found = found;
++			}
++			strlcpy(c->asker, me, sizeof(c->asker));
++			return;
++		}
++		uint32_t zero = 0;
++		if (c->used == 0 &&
++		    __atomic_compare_exchange_n(&c->used, &zero, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			strlcpy(c->name, cls, sizeof(c->name));
++			strlcpy(c->asker, me, sizeof(c->asker));
++			c->asks = 1;
++			c->found = found;
++			__atomic_store_n(&c->used, 2, __ATOMIC_RELEASE);
++			printf("GPUCHK: %s looks for %s: %u found\n", me, cls, found);
++			return;
++		}
++	}
++}
++
++void
++p8gc_surface(void)
++{
++	__atomic_fetch_add(&p8gc_surfaces, 1, __ATOMIC_RELAXED);
++}
++
++void
++p8gc_crash(const char *name, int sig)
++{
++	uint32_t i = __atomic_fetch_add(&p8gc_ncrash, 1, __ATOMIC_RELAXED) % P8GC_CRASHES;
++	strlcpy(p8gc_crash_log[i].name, name, sizeof(p8gc_crash_log[i].name));
++	p8gc_crash_log[i].sig = sig;
++	p8gc_crash_log[i].gpu = 0;
++	for (int k = 0; k < 8; k++) {
++		if (p8gc_gpu_procs[k][0] && strncmp(p8gc_gpu_procs[k], name, 23) == 0) {
++			p8gc_crash_log[i].gpu = 1;
++		}
++	}
++	p8gc_report();
++}
++
++/* The summary as up to 7 short lines; returns how many. */
++static int
++p8gc_lines(char out[7][64])
++{
++	int n = 0, asked = 0, found_any = 0;
++	const struct p8gc_class *top = NULL;
++
++	for (int i = 0; i < P8GC_CLASSES; i++) {
++		const struct p8gc_class *c = &p8gc_cls[i];
++		if (c->used != 2) {
++			continue;
++		}
++		asked++;
++		if (c->found) {
++			found_any = 1;
++		}
++		if (top == NULL || c->asks > top->asks) {
++			top = c;
++		}
++	}
++	if (!asked) {
++		snprintf(out[n++], 64, "METAL: nothing has asked for a GPU yet");
++	} else if (!found_any) {
++		snprintf(out[n++], 64, "METAL: NO - no GPU driver iOS knows");
++		snprintf(out[n++], 64, " (iOS wants Apple's GPU, Pixel has Mali)");
++		snprintf(out[n++], 64, " most asked: %.30s x%u by %.14s",
++		    top->name, top->asks, top->asker);
++	} else {
++		snprintf(out[n++], 64, "METAL: GPU driver FOUND (%.30s)", top->name);
++	}
++	if (p8gc_frames) {
++		snprintf(out[n++], 64, "SCREEN: %s, %u frames %u surfaces",
++		    found_any ? "drawn" : "drawn on CPU", p8gc_frames, p8gc_surfaces);
++	} else {
++		snprintf(out[n++], 64, "SCREEN: no frames yet, %u surfaces", p8gc_surfaces);
++	}
++	uint32_t nc = p8gc_ncrash;
++	for (uint32_t k = nc > 3 ? nc - 3 : 0; k < nc && n < 7; k++) {
++		const typeof(p8gc_crash_log[0]) *c = &p8gc_crash_log[k % P8GC_CRASHES];
++		snprintf(out[n++], 64, "CRASH: %.20s sig %d%s", c->name, c->sig,
++		    c->gpu ? " (had asked for GPU)" : "");
++	}
++	return n;
++}
++
++static void
++p8gc_report(void)
++{
++	char l[7][64];
++	int n = p8gc_lines(l);
++	for (int i = 0; i < n; i++) {
++		printf("GPUCHK: %s\n", l[i]);
++	}
++}
++
++#define P8GC_SCALE	2
++#define P8GC_CW		(8 * P8GC_SCALE)
++#define P8GC_LH		(16 * P8GC_SCALE + 4)
++
++static void
++p8gc_text(uintptr_t px, uint32_t stride, uint32_t w, uint32_t x0, uint32_t y0,
++    const char *s, uint32_t color)
++{
++	for (uint32_t x = x0; *s && x + P8GC_CW <= w; s++, x += P8GC_CW) {
++		const unsigned char *g = &iso_font[(unsigned char)*s * 16];
++		for (uint32_t r = 0; r < 16 * P8GC_SCALE; r++) {
++			uint32_t *row = (uint32_t *)(px + (uint64_t)(y0 + r) * stride) + x;
++			unsigned char bits = g[r / P8GC_SCALE];
++			for (uint32_t c = 0; c < P8GC_CW; c++) {
++				if (bits & (1u << (c / P8GC_SCALE))) {
++					row[c] = color;
++				}
++			}
++		}
++	}
++}
++
++void
++p8gc_overlay(uintptr_t pixels, uint32_t stride, uint32_t w, uint32_t h)
++{
++	uint32_t f = __atomic_add_fetch(&p8gc_frames, 1, __ATOMIC_RELAXED);
++	if (f % 600 == 1) {
++		p8gc_report();
++	}
++	if (p8gc_overlay_on < 0) {
++		int on = 0;
++		p8gc_overlay_on = PE_parse_boot_argn("p8gpucheck", &on, sizeof(on)) && on;
++	}
++	if (!p8gc_overlay_on || pixels == 0 || w < 400) {
++		return;
++	}
++	char l[7][64];
++	int n = p8gc_lines(l);
++	uint32_t top = h - (uint32_t)n * P8GC_LH - 160;	/* above the home indicator */
++	for (uint32_t y = top - 8; y < top + (uint32_t)n * P8GC_LH + 4; y++) {
++		uint32_t *row = (uint32_t *)(pixels + (uint64_t)y * stride);
++		for (uint32_t x = 0; x < w; x++) {
++			row[x] = 0xff101010;
++		}
++	}
++	for (int i = 0; i < n; i++) {
++		uint32_t color = l[i][0] == 'C' && l[i][1] == 'R' ? 0xffff6060 :	/* crash: red */
++		    (l[i][0] == 'M' && p8gc_contains(l[i], "NO")) ? 0xffffc040 :	/* metal no: amber */
++		    0xffe0ffe0;
++		p8gc_text(pixels, stride, w, 16, top + (uint32_t)i * P8GC_LH, l[i], color);
++	}
++}
++#endif
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..52f4a7b 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2640,6 +2640,27 @@ sweet_iolog(char *name, size_t len)
+ 	return false;
+ }
+ 
++/* Pixel 8 GPU check (bsd/dev/pixel8_gpucheck.c): the class a lookup asks for. */
++extern "C" void p8gc_lookup(const char *cls, unsigned found);
++extern "C" int p8gc_wants(const char *cls);
++
++static const char *
++p8gc_class_of(OSDictionary *dict)
++{
++	static const char * const keys[] = { "IOProviderClass", "IONameMatch", "IOClass" };
++	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		OSString *s = OSDynamicCast(OSString, dict->getObject(keys[i]));
++		if (s == NULL) {
++			OSArray *a = OSDynamicCast(OSArray, dict->getObject(keys[i]));
++			s = a ? OSDynamicCast(OSString, a->getObject(0)) : NULL;
++		}
++		if (s != NULL && p8gc_wants(s->getCStringNoCopy())) {
++			return s->getCStringNoCopy();
++		}
++	}
++	return NULL;
++}
++
+ /* Compact XML of a matching dictionary, at most 240 characters. */
+ static void
+ sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char *result)
+@@ -2676,6 +2697,16 @@ internal_io_service_get_matching_services(
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		OSIterator *found = IOService::getMatchingServices( dict );
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (const char *gcls = p8gc_class_of(dict)) {
++			unsigned int gcount = 0;
++			if (found != NULL) {
++				while (found->getNextObject() != NULL) {
++					gcount++;
++				}
++				found->reset();
++			}
++			p8gc_lookup(gcls, gcount);
++		}
+ 		char sname[32];
+ 		if (sweet_iolog(sname, sizeof(sname))) {
+ 			unsigned int count = 0;
+@@ -2776,6 +2807,9 @@ internal_io_service_get_matching_service(
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (const char *gcls = p8gc_class_of(dict)) {
++			p8gc_lookup(gcls, *service ? 1 : 0);
++		}
+ 		char sname[32];
+ 		if (sweet_iolog(sname, sizeof(sname))) {
+ 			sweet_iolog_dict(sname, "matching1", dict,
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b880f62..ef5561e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -38,6 +38,7 @@
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_g7touch_overlay(uintptr_t pixels, uint32_t stride, uint32_t w, uint32_t h);
++extern "C" void p8gc_overlay(uintptr_t pixels, uint32_t stride, uint32_t w, uint32_t h);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -501,6 +502,7 @@ AppleCLCD::present(const uint8_t *rec, uint32_t level)
+ 		s->release();
+ 	}
+ 	sweet_g7touch_overlay(fPixels, fRowBytes, fWidth, fHeight);
++	p8gc_overlay(fPixels, fRowBytes, fWidth, fHeight);	/* Pixel 8 GPU check */
+ }
+ 
+ bool
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..4fd8939 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -646,9 +646,12 @@ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArgument
+ 	return ret;
+ }
+ 
++extern "C" void p8gc_surface(void);	/* Pixel 8 GPU check */
++
+ IOReturn
+ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ {
++	p8gc_surface();
+ 	const char *buf = (const char *)args->structureInput;
+ 	uint32_t len = args->structureInputSize;
+ 	char *copy = NULL;
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index a20a764..64a5c57 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -834,6 +834,7 @@ exception_triage(
+  */
+ void sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
+ static void sweet_crash_strings(const char *name);
++void p8gc_crash(const char *name, int sig);	/* Pixel 8 GPU check */
+ 
+ void
+ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
+@@ -848,6 +849,7 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
+ 		slide = sr->sr_slide;
+ 		vm_shared_region_deallocate(sr);
+ 	}
++	p8gc_crash(name, sig);
+ 	printf("CRASH %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx mh 0x%llx\n",
+ 	    name, pid, sig, code, subcode, slide, mh);
+ 	if (ss == NULL || !is_saved_state64(ss)) {
