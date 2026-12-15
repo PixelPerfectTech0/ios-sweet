@@ -1,0 +1,264 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 864119c..3d09213 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_g7touch.c			standard
+ bsd/dev/pixel8_gpucheck.c		standard
++bsd/dev/pixel8_keys.c		standard
+ bsd/dev/g7_gpu.c			standard
+ bsd/dev/g7_perf.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/pixel8_keys.c b/bsd/dev/pixel8_keys.c
+new file mode 100755
+index 0000000..6a04510
+--- /dev/null
++++ b/bsd/dev/pixel8_keys.c
+@@ -0,0 +1,201 @@
++/*
++ * Pixel 8 (shiba) buttons: power, volume up, volume down.
++ *
++ * Google's board device tree (dtbo overlay "ZUMA SHIBA MP", gpio-keys node)
++ * wires all three keys to plain GPIOs of the always-on pin controller
++ * pinctrl@154D0000 ("google,zuma-pinctrl"), active low:
++ *   KEY_POWER       gpa4-0  (pull-up)
++ *   KEY_VOLUMEDOWN  gpa4-1  (external pull-up)
++ *   KEY_VOLUMEUP    gpa6-2  (external pull-up)
++ * Samsung/Exynos pin banks are 0x20 apart (CON +0, DAT +4, PUD +8, DRV +c),
++ * listed in device-tree order: gpa0..gpa4 then gpa6 (there is no gpa5), so
++ * gpa4 = +0x80 and gpa6 = +0xa0. The bootloader reads these keys itself
++ * (Power + Volume Down = fastboot), so their pins are already inputs: this
++ * driver only READS the DAT registers, it never writes the pin controller.
++ * The other plausible gpa6 slot (+0xc0) is logged too, so the first run on
++ * the phone shows whether the bank guess is right.
++ *
++ * Presses go to iOS through sweet_hid_key() (SweetHID.cpp: 0 power, 1 volume
++ * up, 2 volume down). Holding Power + Volume Down for P8KEYS_COMBO_S seconds
++ * restarts the phone into the fastboot screen (Google's pixel-reboot: boot
++ * mode 0xfc in PMU_ALIVE + 0x810, written through EL3, then PSCI reset).
++ *
++ * Boot-args: p8keys=0 disables it; p8keys_combo=0 disables the restart combo.
++ * The decision logic (p8keys_step) has a host test: xnu/p8keys/test.
++ */
++#ifndef P8KEYS_HOST_TEST
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_key(int key, int down);
++extern uint64_t mach_absolute_time(void);
++#endif
++#include "pixel8_keys.h"
++
++#define P8KEYS_PINCTRL_PA   0x154d0000u
++#define P8KEYS_GPA4_DAT     (0x80u + 0x4u)
++#define P8KEYS_GPA6_DAT     (0xa0u + 0x4u)
++#define P8KEYS_GPA6_ALT_DAT (0xc0u + 0x4u)
++#define P8KEYS_POLL_MS      20u
++#define P8KEYS_COMBO_S      3u
++
++#define PMU_ALIVE_PA        0x15460000u
++#define PMU_REBOOT_CMD      0x810u
++#define REBOOT_MODE_FASTBOOT_SCREEN 0xfcu   /* "bootloader" */
++#define SMC_PMU_SEC_REG     0x82000504u
++#define PSCI_SYSTEM_RESET   0x84000009u
++
++/*
++ * One poll: raw DAT values in, key changes out (through report()).
++ * Returns 1 when the restart combo has been held long enough.
++ */
++int
++p8keys_step(struct p8keys_state *s, uint32_t gpa4, uint32_t gpa6, uint32_t now_ms,
++    void (*report)(int key, int down))
++{
++	int now[3];
++	now[0] = !(gpa4 & 1u);          /* power, gpa4-0 */
++	now[1] = !(gpa6 & 4u);          /* volume up, gpa6-2 */
++	now[2] = !(gpa4 & 2u);          /* volume down, gpa4-1 */
++
++	if (!s->primed) {
++		/* A key that reads as held at start-up (wrong bank, or held through
++		 * boot) is ignored until it has been seen released once. */
++		for (int k = 0; k < 3; k++) {
++			s->down[k] = now[k];
++			s->blocked[k] = now[k];
++		}
++		s->primed = 1;
++		return 0;
++	}
++	for (int k = 0; k < 3; k++) {
++		if (now[k] == s->down[k]) {
++			continue;
++		}
++		s->down[k] = now[k];
++		if (s->blocked[k]) {
++			if (!now[k]) {
++				s->blocked[k] = 0;
++			}
++			continue;
++		}
++		report(k, now[k]);
++	}
++	if (s->combo_enabled && s->down[0] && s->down[2] && !s->blocked[0] && !s->blocked[2]) {
++		if (!s->combo_since_ms) {
++			s->combo_since_ms = now_ms ? now_ms : 1;
++		} else if (now_ms - s->combo_since_ms >= P8KEYS_COMBO_S * 1000u) {
++			return 1;
++		}
++	} else {
++		s->combo_since_ms = 0;
++	}
++	return 0;
++}
++
++#ifndef P8KEYS_HOST_TEST
++
++static vm_offset_t p8k_pin;
++static struct p8keys_state p8k_state;
++static int p8k_chan;
++
++static inline uint32_t
++p8k_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(p8k_pin + off);
++}
++
++static void
++p8k_report(int key, int down)
++{
++	static const char *const names[] = { "power", "volume up", "volume down" };
++	printf("P8 KEYS: %s %s\n", names[key], down ? "down" : "up");
++	sweet_hid_key(key, down);
++}
++
++static uint64_t
++p8k_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++	    :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	    "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++/* Power + Volume Down held: restart into the fastboot screen. */
++static void __attribute__((noreturn))
++p8k_restart_to_fastboot(void)
++{
++	printf("P8 KEYS: Power + Volume Down held %u s: restarting into fastboot\n", P8KEYS_COMBO_S);
++	uint64_t r = p8k_smc(SMC_PMU_SEC_REG, PMU_ALIVE_PA + PMU_REBOOT_CMD, 1, REBOOT_MODE_FASTBOOT_SCREEN);
++	printf("P8 KEYS: boot mode write -> %#llx\n", r);
++	delay(200 * 1000);      /* let the console log thread see the lines */
++	(void)p8k_smc(PSCI_SYSTEM_RESET, 0, 0, 0);
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
++
++static void
++p8k_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	uint32_t alt_last = p8k_rd(P8KEYS_GPA6_ALT_DAT);
++	for (;;) {
++		uint32_t gpa4 = p8k_rd(P8KEYS_GPA4_DAT);
++		uint32_t gpa6 = p8k_rd(P8KEYS_GPA6_DAT);
++		uint32_t alt = p8k_rd(P8KEYS_GPA6_ALT_DAT);
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		if (alt != alt_last) {
++			/* bank check: if volume up shows up here, gpa6 is at +0xc0 */
++			printf("P8 KEYS: check: +0xc4 changed %#x -> %#x (gpa4 %#x gpa6 %#x)\n",
++			    alt_last, alt, gpa4, gpa6);
++			alt_last = alt;
++		}
++		if (p8keys_step(&p8k_state, gpa4, gpa6, (uint32_t)(ns / 1000000u), p8k_report)) {
++			p8k_restart_to_fastboot();
++		}
++		uint64_t deadline;
++		clock_interval_to_deadline(P8KEYS_POLL_MS, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&p8k_chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++void
++pixel8_keys_init(void)
++{
++	int enabled = 0, combo = 1;
++	thread_t thread;
++
++	(void)PE_parse_boot_argn("p8keys", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	(void)PE_parse_boot_argn("p8keys_combo", &combo, sizeof(combo));
++	p8k_state.combo_enabled = combo;
++	p8k_pin = ml_io_map(P8KEYS_PINCTRL_PA, 0x1000);
++	if (!p8k_pin) {
++		printf("P8 KEYS: pin controller mapping failed\n");
++		return;
++	}
++	printf("P8 KEYS: Pixel 8 buttons: gpa4 con=%#x dat=%#x, gpa6 con=%#x dat=%#x, +0xc0 con=%#x dat=%#x, combo %s\n",
++	    p8k_rd(0x80), p8k_rd(P8KEYS_GPA4_DAT), p8k_rd(0xa0), p8k_rd(P8KEYS_GPA6_DAT),
++	    p8k_rd(0xc0), p8k_rd(P8KEYS_GPA6_ALT_DAT), combo ? "on" : "off");
++	if (kernel_thread_start(p8k_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif
+diff --git a/bsd/dev/pixel8_keys.h b/bsd/dev/pixel8_keys.h
+new file mode 100755
+index 0000000..1f3999a
+--- /dev/null
++++ b/bsd/dev/pixel8_keys.h
+@@ -0,0 +1,19 @@
++#pragma once
++#ifdef P8KEYS_HOST_TEST
++#include <stdint.h>
++#else
++#include <sys/types.h>
++#endif
++
++/* Pixel 8 buttons (pixel8_keys.c). Keys: 0 power, 1 volume up, 2 volume down. */
++struct p8keys_state {
++	int primed;
++	int down[3];
++	int blocked[3];         /* read as held at start: ignored until released */
++	int combo_enabled;
++	uint32_t combo_since_ms;
++};
++
++int p8keys_step(struct p8keys_state *s, uint32_t gpa4, uint32_t gpa6, uint32_t now_ms,
++    void (*report)(int key, int down));
++void pixel8_keys_init(void);
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 60637c1..5f3d913 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -52,6 +52,7 @@ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
++extern void pixel8_keys_init(void);      /* Pixel 8 buttons, boot-arg p8keys=1 */
+ extern void sweet_usb_probe(void);
+ extern void sweet_g7touch_init(void);
+ extern void g7_gpu_init(void);
+@@ -1051,6 +1052,7 @@ sweet_ufs_init(void)
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+ 	sweet_keys_init();
+ 	sweet_touch_init();
++	pixel8_keys_init();
+ 	sweet_usb_probe();
+ 	sweet_g7touch_init();
+ 	g7_gpu_init();          /* G7 Adreno 630, off unless g7gpu=N */
