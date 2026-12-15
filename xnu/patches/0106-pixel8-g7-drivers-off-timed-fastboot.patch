@@ -1,0 +1,110 @@
+diff --git a/bsd/dev/pixel8_keys.c b/bsd/dev/pixel8_keys.c
+index 19771cc..7361123 100755
+--- a/bsd/dev/pixel8_keys.c
++++ b/bsd/dev/pixel8_keys.c
+@@ -20,7 +20,9 @@
+  * restarts the phone into the fastboot screen (Google's pixel-reboot: boot
+  * mode 0xfc in PMU_ALIVE + 0x810, written through EL3, then PSCI reset).
+  *
+- * Boot-args: p8keys=0 disables it; p8keys_combo=0 disables the restart combo.
++ * Boot-args: p8keys=0 disables it; p8keys_combo=0 disables the restart combo;
++ * p8fastboot=N restarts into fastboot by itself N seconds after start-up (for
++ * tests with nobody at the phone).
+  * The decision logic (p8keys_step) has a host test: xnu/p8keys/test.
+  */
+ #ifndef P8KEYS_HOST_TEST
+@@ -106,6 +108,7 @@ p8keys_step(struct p8keys_state *s, uint32_t gpa4, uint32_t gpa6, uint32_t now_m
+ static vm_offset_t p8k_pin;
+ static struct p8keys_state p8k_state;
+ static int p8k_chan;
++static uint32_t p8k_fastboot_s;	/* p8fastboot=N: timed restart, 0 = off */
+ 
+ static inline uint32_t
+ p8k_rd(uint32_t off)
+@@ -138,9 +141,9 @@ p8k_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
+ 
+ /* Power + Volume Down held: restart into the fastboot screen. */
+ static void __attribute__((noreturn))
+-p8k_restart_to_fastboot(void)
++p8k_restart_to_fastboot(const char *why)
+ {
+-	printf("P8 KEYS: Power + Volume Down held %u s: restarting into fastboot\n", P8KEYS_COMBO_S);
++	printf("P8 KEYS: %s: restarting into fastboot\n", why);
+ 	uint64_t r = p8k_smc(SMC_PMU_SEC_REG, PMU_ALIVE_PA + PMU_REBOOT_CMD, 1, REBOOT_MODE_FASTBOOT_SCREEN);
+ 	printf("P8 KEYS: boot mode write -> %#llx\n", r);
+ 	delay(200 * 1000);      /* let the console log thread see the lines */
+@@ -158,6 +161,8 @@ p8k_thread(void *arg, wait_result_t wr)
+ 	(void)arg;
+ 	(void)wr;
+ 	uint32_t alt_last = p8k_rd(P8KEYS_GPA6_ALT_DAT);
++	uint64_t start_ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
+ 	for (;;) {
+ 		uint32_t gpa4 = p8k_rd(P8KEYS_GPA4_DAT);
+ 		uint32_t gpa6 = p8k_rd(P8KEYS_GPA6_DAT);
+@@ -171,7 +176,10 @@ p8k_thread(void *arg, wait_result_t wr)
+ 			alt_last = alt;
+ 		}
+ 		if (p8keys_step(&p8k_state, gpa4, gpa6, (uint32_t)(ns / 1000000u), p8k_report)) {
+-			p8k_restart_to_fastboot();
++			p8k_restart_to_fastboot("Power + Volume Down held");
++		}
++		if (p8k_fastboot_s && ns - start_ns >= (uint64_t)p8k_fastboot_s * NSEC_PER_SEC) {
++			p8k_restart_to_fastboot("p8fastboot timer");
+ 		}
+ 		uint64_t deadline;
+ 		clock_interval_to_deadline(P8KEYS_POLL_MS, NSEC_PER_MSEC, &deadline);
+@@ -191,6 +199,7 @@ pixel8_keys_init(void)
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("p8keys_combo", &combo, sizeof(combo));
++	(void)PE_parse_boot_argn("p8fastboot", &p8k_fastboot_s, sizeof(p8k_fastboot_s));
+ 	p8k_state.combo_enabled = combo;
+ 	p8k_pin = ml_io_map(P8KEYS_PINCTRL_PA, 0x1000);
+ 	if (!p8k_pin) {
+@@ -200,6 +209,9 @@ pixel8_keys_init(void)
+ 	printf("P8 KEYS: Pixel 8 buttons: gpa4 con=%#x dat=%#x, gpa6 con=%#x dat=%#x, +0xc0 con=%#x dat=%#x, combo %s\n",
+ 	    p8k_rd(0x80), p8k_rd(P8KEYS_GPA4_DAT), p8k_rd(0xa0), p8k_rd(P8KEYS_GPA6_DAT),
+ 	    p8k_rd(0xc0), p8k_rd(P8KEYS_GPA6_ALT_DAT), combo ? "on" : "off");
++	if (p8k_fastboot_s) {
++		printf("P8 KEYS: will restart into fastboot after %u s (p8fastboot)\n", p8k_fastboot_s);
++	}
+ 	if (kernel_thread_start(p8k_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 3d74416..f362e30 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1051,14 +1051,25 @@ sweet_ufs_init(void)
+ 	sweet_log_start();
+ 	sweet_sample_start();
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+-	sweet_keys_init();
+-	sweet_touch_init();
+ 	pixel8_keys_init();
+ 	pixel8_touch_init();
+-	sweet_usb_probe();
+-	sweet_g7touch_init();
+-	g7_gpu_init();          /* G7 Adreno 630, off unless g7gpu=N */
+-	g7_perf_init();         /* G7 CPU clock speed (g7perf=%, default 85) */
++	/*
++	 * LG G7 (Qualcomm SDM845) drivers: on the Pixel 8 their register addresses
++	 * belong to other Tensor hardware (g7_perf even wrote CPU clock registers
++	 * by default), so they only run with g7drivers=1.
++	 */
++	int g7drivers = 0;
++	(void)PE_parse_boot_argn("g7drivers", &g7drivers, sizeof(g7drivers));
++	if (g7drivers) {
++		sweet_keys_init();
++		sweet_touch_init();
++		sweet_usb_probe();
++		sweet_g7touch_init();
++		g7_gpu_init();          /* G7 Adreno 630, off unless g7gpu=N */
++		g7_perf_init();         /* G7 CPU clock speed (g7perf=%, default 85) */
++	} else {
++		printf("SWEET UFS: LG G7 drivers skipped on the Pixel 8 (g7drivers=1 runs them)\n");
++	}
+ 	return 0;
+ }
+ 
