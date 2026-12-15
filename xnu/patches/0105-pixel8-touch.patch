@@ -1,0 +1,725 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 3d09213..83b2f9c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_g7touch.c			standard
+ bsd/dev/pixel8_gpucheck.c		standard
+ bsd/dev/pixel8_keys.c		standard
++bsd/dev/pixel8_touch.c		standard
+ bsd/dev/g7_gpu.c			standard
+ bsd/dev/g7_perf.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/pixel8_touch.c b/bsd/dev/pixel8_touch.c
+new file mode 100755
+index 0000000..f519655
+--- /dev/null
++++ b/bsd/dev/pixel8_touch.c
+@@ -0,0 +1,650 @@
++/*
++ * Pixel 8 (shiba) touch screen: Goodix Berlin-D (gt9916, "9916R") on SPI.
++ *
++ * Everything here was tried first on the phone with the shim probe
++ * (shim/touch2.c, pixel8-touch5.img, 2026-12-15: 8 taps read, 0 bad frames).
++ * Facts and sources: TOUCH-NOTES.md.
++ *
++ *  Power   S2MPG14 LDO25M (reg 0x43, 1.8 V DVDD/vddio) and LDO4M (reg 0x2E,
++ *          3.3 V AVDD), switched through ACPM (the power firmware): IPC
++ *          channel 2, mailbox 0x15110000, queues in APM SRAM 0x15700000.
++ *          Bit 7 = on; the driver only sets it if the voltage field already
++ *          reads 1.8 V / 3.3 V (0x2C / 0x3C).
++ *  Reset   gpp21-2 (pinctrl 0x10C40000 + 0x40), active low.
++ *  Bus     SPI20 = HSI0 USI2 (0x111D0000), USI mode SPI (sysreg_hsi0 +0x101c
++ *          = 2). Its clock mux must be on OSCCLK (CMU_HSI0 +0x101c = 1), the
++ *          Q-channel clock request set and the 4 gates in manual-on, or the
++ *          block shifts nothing. Mode 0, 8-bit, manual chip select, polled.
++ *  Chip    Goodix SPI protocol (mainline goodix_berlin_spi.c): read = F1 +
++ *          BE32 addr + 3 dummy, data from byte 8; write = F0 + BE32 addr + data.
++ *          Bring-up: vddio, 3 ms, avdd, 15 ms, reset high, 4 ms, "dev confirm"
++ *          (8 x 0xAA to 0x10000, read back), 100 ms, IC info (0x10070) ->
++ *          touch data address (0x10308 on this phone).
++ *  Events  8-byte header (status bit 7 touch, bit 6 request; contacts =
++ *          byte 2 & 0xF; le16 sum at 6), then 14 bytes a contact (status:
++ *          id in bits 7:4; le16 x, le16 y; 8 bytes size/shape) and a le16 sum
++ *          of the contact bytes. Clear by writing 0 to the status byte.
++ *          Coordinates are panel pixels, 1080 x 2400 portrait, which is
++ *          SweetHID's own coordinate base, so they go through unchanged.
++ *
++ * The interrupt line (gpn0-0) only pulses briefly per frame, so the driver
++ * polls the status byte every P8T_POLL_MS instead of watching the line.
++ * Contacts go to iOS through sweet_hid_touch(id, down, x, y).
++ *
++ * Boot-args: p8touch=1 enables it; p8touch_log=N logs the first N contact
++ * changes (default 20).
++ * The frame decoder (p8touch_frame) has a host test: xnu/p8touch/test.
++ */
++#ifndef P8TOUCH_HOST_TEST
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>            /* assert_wait_deadline, thread_block */
++#include <machine/machine_routines.h>
++#include <mach/mach_time.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern uint64_t mach_absolute_time(void);
++#endif
++#include "pixel8_touch.h"
++
++/* ------------------------------------------------------------------------ */
++/* Frame decoding (no hardware: host-tested)                                */
++
++static unsigned
++p8t_sum_ok(const uint8_t *d, unsigned n)
++{
++	uint32_t s = 0;
++	if (n < 2) {
++		return 0;
++	}
++	for (unsigned i = 0; i < n - 2; i++) {
++		s += d[i];
++	}
++	return (uint16_t)s == (uint16_t)(d[n - 2] | d[n - 1] << 8);
++}
++
++unsigned
++p8touch_frame_len(unsigned n)
++{
++	return P8TOUCH_HDR + n * P8TOUCH_REC + 2u;
++}
++
++int
++p8touch_frame(struct p8touch_state *s, const uint8_t *e, unsigned len,
++    void (*report)(int id, int down, int x, int y))
++{
++	if (len < P8TOUCH_HDR || !e[0]) {
++		return P8T_EMPTY;
++	}
++	if (!p8t_sum_ok(e, P8TOUCH_HDR)) {
++		s->bad++;
++		return P8T_BAD;
++	}
++	s->frames++;
++	int ret = P8T_DONE;
++	if (e[0] & 0x80) {
++		unsigned n = e[2] & 0xfu;
++		if (n > P8TOUCH_MAX) {
++			s->bad++;
++			return P8T_BAD;
++		}
++		if (len < p8touch_frame_len(n)) {
++			return P8T_MORE;
++		}
++		if (n && !p8t_sum_ok(e + P8TOUCH_HDR, n * P8TOUCH_REC + 2u)) {
++			s->bad++;
++			return P8T_BAD;
++		}
++		uint32_t now = 0;
++		for (unsigned i = 0; i < n; i++) {
++			const uint8_t *r = e + P8TOUCH_HDR + i * P8TOUCH_REC;
++			unsigned id = r[0] >> 4;
++			if (id >= P8TOUCH_MAX || (now & (1u << id))) {
++				continue;
++			}
++			int x = r[2] | r[3] << 8, y = r[4] | r[5] << 8;
++			if (x >= P8TOUCH_W) {
++				x = P8TOUCH_W - 1;
++			}
++			if (y >= P8TOUCH_H) {
++				y = P8TOUCH_H - 1;
++			}
++			now |= 1u << id;
++			s->x[id] = x;
++			s->y[id] = y;
++			report((int)id, 1, x, y);       /* down, or moved */
++		}
++		uint32_t gone = s->down & ~now;
++		for (unsigned id = 0; id < P8TOUCH_MAX; id++) {
++			if (gone & (1u << id)) {
++				report((int)id, 0, s->x[id], s->y[id]);
++			}
++		}
++		s->down = now;
++	}
++	if ((e[0] & 0x40) && e[2] == 3) {
++		ret = P8T_RESET;
++	}
++	return ret;
++}
++
++#ifndef P8TOUCH_HOST_TEST
++
++/* ------------------------------------------------------------------------ */
++/* Hardware                                                                  */
++
++#define ACPM_MBOX_PA    0x15110000u
++#define ACPM_INTGR1     0x40u
++#define ACPM_SRAM_PA    0x15700000u
++#define ACPM_SRAM_SIZE  0x58000u
++#define ACPM_INITDATA   0xa000u
++#define INIT_CHANS      0x08u
++#define INIT_NUM        0x18u
++#define CH_SIZE         0x48u
++#define CH_ID           0x00u
++#define CH_RX_REAR      0x10u
++#define CH_RX_FRONT     0x14u
++#define CH_RX_BASE      0x18u
++#define CH_TX_REAR      0x28u
++#define CH_TX_FRONT     0x2cu
++#define CH_TX_BASE      0x30u
++#define CH_QLEN         0x34u
++#define CH_MLEN         0x38u
++#define PMIC_IPC_ID     2u
++#define TYPE_PMIC       1u
++#define FUNC_READ       0u
++#define FUNC_UPDATE     2u
++
++#define L4M_CTRL        0x2E
++#define L25M_CTRL       0x43
++#define LDO_ON          0x80
++#define L4M_3V3         0x3C
++#define L25M_1V8        0x2C
++
++#define PIN_GPP_PA      0x10C40000u
++#define GPP21           0x40u
++#define RST_PIN         2u
++#define PIN_ALIVE_PA    0x15060000u     /* gpn0: touch interrupt line (logged only) */
++
++#define CMU_HSI0_PA     0x11000000u
++#define MUX_USI2        0x101cu
++#define QCH_USI2        0x30ccu
++#define GATE_MANUAL     (1u << 20)
++#define GATE_ON         (1u << 21)
++#define SYSREG_HSI0_PA  0x11020000u
++#define USI_SW_CONF     0x101cu
++
++#define SPI20_PA        0x111D0000u
++#define CH_CFG          0x00u
++#define MODE_CFG        0x08u
++#define CS_REG          0x0cu
++#define INT_EN          0x10u
++#define STATUS          0x14u
++#define TX_DATA         0x18u
++#define RX_DATA         0x1cu
++#define PACKET_CNT      0x20u
++#define PENDING_CLR     0x24u
++#define SWAP_CFG        0x28u
++#define FB_CLK          0x2cu
++#define USI_CON         0xc4u
++#define CH_TX_ON        (1u << 0)
++#define CH_RX_ON        (1u << 1)
++#define CH_SW_RST       (1u << 5)
++#define CS_INACTIVE     (1u << 0)
++#define PACKET_EN       (1u << 16)
++#define RX_LVL(s)       (((s) >> 15) & 0x7fu)
++#define SPI_FIFO        64u
++
++#define GDX_BOOTOPTION  0x10000u
++#define GDX_FW_VERSION  0x10014u
++#define GDX_IC_INFO     0x10070u
++#define GDX_READ        0xF1
++#define GDX_WRITE       0xF0
++#define GDX_DUMMY       3u
++
++#define P8T_POLL_MS     8u
++
++static vm_offset_t mbox, sram, pin_gpp, pin_alive, cmu, sysreg, spi;
++static vm_offset_t pmic_ch;
++static uint8_t pmic_seq = 10;
++static uint32_t touch_addr;
++static struct p8touch_state p8t_state;
++static int p8t_log = 20;
++static int p8t_chan;
++
++static inline uint32_t rd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline void wr(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
++
++static uint64_t
++now_ns(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&p8t_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ---- ACPM: S2MPG14 register read / update ---- */
++
++static int in_sram(uint32_t off, uint32_t len) { return off < ACPM_SRAM_SIZE && len <= ACPM_SRAM_SIZE - off; }
++
++/* rear/front fields hold SRAM offsets of the index words, not the indexes */
++static vm_offset_t
++idx(uint32_t field)
++{
++	uint32_t off = rd(pmic_ch, field);
++	return in_sram(off, 4) ? sram + off : 0;
++}
++
++static int
++acpm_open(void)
++{
++	uint32_t num = rd(sram, ACPM_INITDATA + INIT_NUM), off = rd(sram, ACPM_INITDATA + INIT_CHANS);
++	if (!num || num > 32 || !in_sram(off, num * CH_SIZE)) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < num; i++) {
++		if (rd(sram, off + i * CH_SIZE + CH_ID) == PMIC_IPC_ID) {
++			pmic_ch = sram + off + i * CH_SIZE;
++		}
++	}
++	return pmic_ch != 0;
++}
++
++/* Returns firmware code << 8 | value, or 0x1001 bad channel, 0x1002 full, 0x1003 no reply. */
++static uint32_t
++pmic_xfer(uint32_t func, uint8_t reg, uint8_t val, uint8_t mask)
++{
++	uint32_t qlen = rd(pmic_ch, CH_QLEN), mlen = rd(pmic_ch, CH_MLEN);
++	uint32_t txb = rd(pmic_ch, CH_RX_BASE), rxb = rd(pmic_ch, CH_TX_BASE);
++	vm_offset_t tx_front = idx(CH_RX_FRONT), tx_rear = idx(CH_RX_REAR);
++	vm_offset_t rx_front = idx(CH_TX_FRONT), rx_rear = idx(CH_TX_REAR);
++	if (!qlen || qlen > 64 || mlen < 16 || mlen > 64 || !in_sram(txb, qlen * mlen) ||
++	    !in_sram(rxb, qlen * mlen) || !tx_front || !tx_rear || !rx_front || !rx_rear) {
++		return 0x1001;
++	}
++	uint32_t front = rd(tx_front, 0), next = (front + 1) % qlen;
++	if (front >= qlen || rd(tx_rear, 0) == next) {
++		return 0x1002;
++	}
++	if (rd(rx_front, 0) < qlen) {
++		wr(rx_rear, 0, rd(rx_front, 0));
++	}
++	pmic_seq = pmic_seq >= 63 ? 1 : pmic_seq + 1;
++	uint8_t seq = pmic_seq;
++	vm_offset_t slot = sram + txb + mlen * front;
++	wr(slot, 0, reg | TYPE_PMIC << 8 | 0u << 12 | (uint32_t)seq << 16);
++	wr(slot, 4, func | (uint32_t)val << 8 | (uint32_t)mask << 16);
++	wr(slot, 8, 0);
++	wr(slot, 12, 0);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr(tx_front, 0, next);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr(mbox, ACPM_INTGR1, 1u << PMIC_IPC_ID);
++
++	uint64_t end = now_ns() + 100 * NSEC_PER_MSEC;
++	while (now_ns() < end) {
++		uint32_t f = rd(rx_front, 0), i = rd(rx_rear, 0);
++		while (i != f && i < qlen && f < qlen) {
++			vm_offset_t e = sram + rxb + mlen * i;
++			uint32_t w0 = rd(e, 0), w1 = rd(e, 4);
++			i = (i + 1) % qlen;
++			wr(rx_rear, 0, i);
++			if (((w0 >> 16) & 0x3f) == seq) {
++				return ((w1 >> 24) & 0xff) << 8 | ((w1 >> 8) & 0xff);
++			}
++		}
++		delay(20);
++	}
++	return 0x1003;
++}
++
++static uint32_t pmic_read(uint8_t reg) { return pmic_xfer(FUNC_READ, reg, 0, 0); }
++static uint32_t pmic_update(uint8_t reg, uint8_t val, uint8_t mask) { return pmic_xfer(FUNC_UPDATE, reg, val, mask); }
++
++/* ---- pins, clocks, SPI ---- */
++
++static void
++rst_level(unsigned high)
++{
++	uint32_t d = rd(pin_gpp, GPP21 + 4);
++	wr(pin_gpp, GPP21 + 4, high ? (d | 1u << RST_PIN) : (d & ~(1u << RST_PIN)));
++}
++
++static void
++usi2_clocks_on(void)
++{
++	static const uint32_t gates[] = { 0x20bc, 0x20fc, 0x2100, 0x2120 };
++	wr(cmu, MUX_USI2, (rd(cmu, MUX_USI2) & ~1u) | 1u);     /* OSCCLK */
++	for (int i = 0; i < 1000 && (rd(cmu, MUX_USI2) & (1u << 16)); i++) {
++		delay(1);
++	}
++	wr(cmu, QCH_USI2, rd(cmu, QCH_USI2) | 2u);
++	for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
++		wr(cmu, gates[i], rd(cmu, gates[i]) | GATE_MANUAL | GATE_ON);
++	}
++	delay(10);
++}
++
++static void
++spi_flush(void)
++{
++	wr(spi, CH_CFG, (rd(spi, CH_CFG) & ~(CH_TX_ON | CH_RX_ON)) | CH_SW_RST);
++	wr(spi, PACKET_CNT, 0);
++	for (int i = 0; i < 128 && RX_LVL(rd(spi, STATUS)); i++) {
++		(void)rd(spi, RX_DATA);
++	}
++	wr(spi, CH_CFG, rd(spi, CH_CFG) & ~CH_SW_RST);
++}
++
++static int
++spi_init(void)
++{
++	wr(sysreg, USI_SW_CONF, (rd(sysreg, USI_SW_CONF) & ~7u) | 2u);
++	wr(spi, USI_CON, 0);
++	wr(spi, CS_REG, CS_INACTIVE);
++	wr(spi, INT_EN, 0);
++	wr(spi, MODE_CFG, 0);
++	wr(spi, PACKET_CNT, 0);
++	wr(spi, PENDING_CLR, 0x1e);
++	wr(spi, PENDING_CLR, 0);
++	wr(spi, SWAP_CFG, 0);
++	wr(spi, FB_CLK, 0);
++	wr(spi, MODE_CFG, 0x3ffu << 19);
++	wr(spi, CH_CFG, 0);
++	spi_flush();
++	return (rd(sysreg, USI_SW_CONF) & 7u) == 2u && rd(spi, MODE_CFG) == 0x3ffu << 19 && (rd(spi, CS_REG) & 1u);
++}
++
++static int
++spi_xfer(uint8_t *buf, unsigned len)
++{
++	int ok = 1;
++	wr(spi, CS_REG, 0);
++	for (unsigned done = 0; done < len && ok;) {
++		unsigned n = len - done > SPI_FIFO ? SPI_FIFO : len - done;
++		spi_flush();
++		wr(spi, PACKET_CNT, n | PACKET_EN);
++		for (unsigned i = 0; i < n; i++) {
++			wr(spi, TX_DATA, buf[done + i]);
++		}
++		wr(spi, CH_CFG, rd(spi, CH_CFG) | CH_TX_ON | CH_RX_ON);
++		uint64_t end = now_ns() + 10 * NSEC_PER_MSEC;
++		while (RX_LVL(rd(spi, STATUS)) < n) {
++			if (now_ns() > end) {
++				ok = 0;
++				break;
++			}
++		}
++		for (unsigned i = 0; i < n && ok; i++) {
++			buf[done + i] = (uint8_t)rd(spi, RX_DATA);
++		}
++		wr(spi, CH_CFG, rd(spi, CH_CFG) & ~(CH_TX_ON | CH_RX_ON));
++		done += n;
++	}
++	wr(spi, CS_REG, CS_INACTIVE);
++	return ok;
++}
++
++/* ---- Goodix ---- */
++
++static uint8_t xbuf[8 + 512];
++
++static int
++gdx_read(uint32_t addr, uint8_t *out, unsigned n)
++{
++	if (n > sizeof(xbuf) - 8) {
++		return 0;
++	}
++	xbuf[0] = GDX_READ;
++	xbuf[1] = (uint8_t)(addr >> 24);
++	xbuf[2] = (uint8_t)(addr >> 16);
++	xbuf[3] = (uint8_t)(addr >> 8);
++	xbuf[4] = (uint8_t)addr;
++	for (unsigned i = 5; i < 8 + n; i++) {
++		xbuf[i] = i < 5 + GDX_DUMMY ? 0xff : 0;
++	}
++	if (!spi_xfer(xbuf, 8 + n)) {
++		return 0;
++	}
++	for (unsigned i = 0; i < n; i++) {
++		out[i] = xbuf[8 + i];
++	}
++	return 1;
++}
++
++static int
++gdx_write(uint32_t addr, const uint8_t *in, unsigned n)
++{
++	if (n > sizeof(xbuf) - 5) {
++		return 0;
++	}
++	xbuf[0] = GDX_WRITE;
++	xbuf[1] = (uint8_t)(addr >> 24);
++	xbuf[2] = (uint8_t)(addr >> 16);
++	xbuf[3] = (uint8_t)(addr >> 8);
++	xbuf[4] = (uint8_t)addr;
++	for (unsigned i = 0; i < n; i++) {
++		xbuf[5 + i] = in[i];
++	}
++	return spi_xfer(xbuf, 5 + n);
++}
++
++static int
++gdx_confirm(void)
++{
++	uint8_t tx[8], rx[8];
++	for (int i = 0; i < 8; i++) {
++		tx[i] = 0xAA;
++	}
++	for (int tries = 0; tries < 3; tries++) {
++		if (gdx_write(GDX_BOOTOPTION, tx, 8) && gdx_read(GDX_BOOTOPTION, rx, 8)) {
++			int same = 1;
++			for (int i = 0; i < 8; i++) {
++				same &= rx[i] == 0xAA;
++			}
++			if (same) {
++				return 1;
++			}
++		}
++		delay(5000);
++	}
++	return 0;
++}
++
++/* touch_data_addr out of the IC info block (mainline goodix_berlin_parse_ic_info) */
++static uint32_t
++gdx_touch_addr(void)
++{
++	static uint8_t info[512];
++	uint8_t l2[2];
++	if (!gdx_read(GDX_IC_INFO, l2, 2)) {
++		return 0;
++	}
++	unsigned len = l2[0] | l2[1] << 8;
++	if (len <= 32 || len > sizeof(info) || !gdx_read(GDX_IC_INFO, info, len) || !p8t_sum_ok(info, len)) {
++		printf("P8 TOUCH: IC info unreadable (len %u)\n", len);
++		return 0;
++	}
++	unsigned off = 2 + 16 + 10 + 4;
++	for (int k = 0; k < 5; k++) {
++		if (off >= len) {
++			return 0;
++		}
++		off += 1 + 2u * info[off];
++	}
++	off += 44;
++	if (off + 4 > len) {
++		return 0;
++	}
++	return info[off] | info[off + 1] << 8 | info[off + 2] << 16 | (uint32_t)info[off + 3] << 24;
++}
++
++static void
++power_off(void)
++{
++	rst_level(0);
++	(void)pmic_update(L4M_CTRL, 0, LDO_ON);
++	delay(1000);
++	(void)pmic_update(L25M_CTRL, 0, LDO_ON);
++}
++
++/* Supplies on, reset released, bus up, chip confirmed. 1 = ready. */
++static int
++bring_up(void)
++{
++	uint32_t l25 = pmic_read(L25M_CTRL), l4 = pmic_read(L4M_CTRL);
++	if (l25 > 0xff || l4 > 0xff || (l25 & 0x3f) != L25M_1V8 || (l4 & 0x3f) != L4M_3V3) {
++		printf("P8 TOUCH: supplies not 1.8/3.3 V (LDO25M %#x LDO4M %#x): not switching on\n", l25, l4);
++		return 0;
++	}
++	/* reset pin: output, low while the supplies come up */
++	wr(pin_gpp, GPP21, (rd(pin_gpp, GPP21) & ~(0xfu << 4 * RST_PIN)) | 1u << 4 * RST_PIN);
++	rst_level(0);
++	(void)pmic_update(L25M_CTRL, LDO_ON, LDO_ON);
++	delay(3000);
++	(void)pmic_update(L4M_CTRL, LDO_ON, LDO_ON);
++	delay(15000);
++	l25 = pmic_read(L25M_CTRL);
++	l4 = pmic_read(L4M_CTRL);
++	if (l25 > 0xff || l4 > 0xff || !(l25 & LDO_ON) || !(l4 & LDO_ON)) {
++		printf("P8 TOUCH: supplies did not come on (LDO25M %#x LDO4M %#x)\n", l25, l4);
++		power_off();
++		return 0;
++	}
++	rst_level(1);
++	delay(4000);
++	usi2_clocks_on();
++	if (!spi_init()) {
++		printf("P8 TOUCH: SPI20 does not answer\n");
++		power_off();
++		return 0;
++	}
++	if (!gdx_confirm()) {
++		printf("P8 TOUCH: chip did not confirm\n");
++		power_off();
++		return 0;
++	}
++	sleep_ms(100);
++	uint8_t v[28];
++	if (gdx_read(GDX_FW_VERSION, v, sizeof(v))) {
++		char name[9];
++		for (int i = 0; i < 8; i++) {
++			name[i] = (v[10 + i] >= 32 && v[10 + i] < 127) ? (char)v[10 + i] : '.';
++		}
++		name[8] = 0;
++		printf("P8 TOUCH: Goodix %s, version checksum %s, sensor %u\n", name,
++		    p8t_sum_ok(v, sizeof(v)) ? "ok" : "BAD", v[23]);
++	}
++	touch_addr = gdx_touch_addr();
++	if (!touch_addr) {
++		printf("P8 TOUCH: no touch data address\n");
++		power_off();
++		return 0;
++	}
++	return 1;
++}
++
++static void
++p8t_report(int id, int down, int x, int y)
++{
++	int was = (p8t_state.down >> id) & 1;
++	if (p8t_log > 0 && was != down) {
++		p8t_log--;
++		printf("P8 TOUCH: finger %d %s at %d,%d\n", id, down ? "down" : "up", x, y);
++	}
++	sweet_hid_touch(id, down, x, y);
++}
++
++static void
++p8t_thread(void *arg, wait_result_t wr_)
++{
++	(void)arg;
++	(void)wr_;
++	uint8_t e[8 + P8TOUCH_MAX * P8TOUCH_REC + 2];
++	const uint8_t zero = 0;
++	unsigned fails = 0;
++
++	for (int attempt = 1; attempt <= 3; attempt++) {
++		if (bring_up()) {
++			break;
++		}
++		if (attempt == 3) {
++			printf("P8 TOUCH: giving up\n");
++			return;
++		}
++		sleep_ms(500);
++	}
++	printf("P8 TOUCH: ready, events at %#x (gpn0 irq line %u)\n", touch_addr, rd(pin_alive, 4) & 1u);
++
++	for (;;) {
++		unsigned len = p8touch_frame_len(2);
++		int r = P8T_EMPTY;
++		if (gdx_read(touch_addr, e, len)) {
++			fails = 0;
++			r = p8touch_frame(&p8t_state, e, len, p8t_report);
++			if (r == P8T_MORE) {
++				len = p8touch_frame_len(e[2] & 0xfu);
++				r = gdx_read(touch_addr, e, len) ? p8touch_frame(&p8t_state, e, len, p8t_report) : P8T_BAD;
++			}
++			if (r != P8T_EMPTY) {
++				(void)gdx_write(touch_addr, &zero, 1);
++			}
++		} else if (++fails == 50) {
++			printf("P8 TOUCH: 50 SPI reads failed in a row\n");
++		}
++		if (r == P8T_RESET) {
++			printf("P8 TOUCH: chip asked for a reset\n");
++			rst_level(0);
++			delay(2000);
++			rst_level(1);
++			sleep_ms(100);
++		}
++		sleep_ms(P8T_POLL_MS);
++	}
++}
++
++void
++pixel8_touch_init(void)
++{
++	int enabled = 0;
++	thread_t thread;
++
++	(void)PE_parse_boot_argn("p8touch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	(void)PE_parse_boot_argn("p8touch_log", &p8t_log, sizeof(p8t_log));
++	mbox = ml_io_map(ACPM_MBOX_PA, 0x1000);
++	sram = ml_io_map(ACPM_SRAM_PA, ACPM_SRAM_SIZE);
++	pin_gpp = ml_io_map(PIN_GPP_PA, 0x1000);
++	pin_alive = ml_io_map(PIN_ALIVE_PA, 0x1000);
++	cmu = ml_io_map(CMU_HSI0_PA, 0x4000);
++	sysreg = ml_io_map(SYSREG_HSI0_PA, 0x2000);
++	spi = ml_io_map(SPI20_PA, 0x1000);
++	if (!mbox || !sram || !pin_gpp || !pin_alive || !cmu || !sysreg || !spi) {
++		printf("P8 TOUCH: register mapping failed\n");
++		return;
++	}
++	if (!acpm_open()) {
++		printf("P8 TOUCH: no ACPM PMIC channel\n");
++		return;
++	}
++	printf("P8 TOUCH: Pixel 8 touch (Goodix gt9916 on SPI20), starting\n");
++	if (kernel_thread_start(p8t_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif
+diff --git a/bsd/dev/pixel8_touch.h b/bsd/dev/pixel8_touch.h
+new file mode 100755
+index 0000000..2dec0f0
+--- /dev/null
++++ b/bsd/dev/pixel8_touch.h
+@@ -0,0 +1,31 @@
++/* Pixel 8 touch (Goodix Berlin-D gt9916 on SPI20). See pixel8_touch.c. */
++#pragma once
++#ifdef P8TOUCH_HOST_TEST
++#include <stdint.h>
++#else
++#include <sys/types.h>
++#endif
++
++#define P8TOUCH_MAX     10u     /* Berlin firmware reports at most 10 contacts */
++#define P8TOUCH_HDR     8u
++#define P8TOUCH_REC     14u     /* Pixel 8 firmware: 14 bytes a contact (mainline Linux: 8) */
++#define P8TOUCH_W       1080
++#define P8TOUCH_H       2400
++
++struct p8touch_state {
++	uint32_t down;                  /* bit per contact id that is down */
++	int x[P8TOUCH_MAX], y[P8TOUCH_MAX];
++	uint32_t frames, bad;
++};
++
++/* p8touch_frame() results */
++#define P8T_EMPTY       0       /* status 0: nothing new, leave the buffer alone */
++#define P8T_DONE        1       /* handled: clear the status byte */
++#define P8T_BAD         2       /* checksum / count wrong: clear and drop */
++#define P8T_MORE        3       /* more contacts than `len` holds: read 8 + n*14 + 2 bytes and call again */
++#define P8T_RESET       4       /* chip asked to be reset (request code 3): clear, then reset it */
++
++unsigned p8touch_frame_len(unsigned n);
++int p8touch_frame(struct p8touch_state *s, const uint8_t *e, unsigned len,
++    void (*report)(int id, int down, int x, int y));
++void pixel8_touch_init(void);
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5f3d913..3d74416 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void pixel8_keys_init(void);      /* Pixel 8 buttons, boot-arg p8keys=1 */
++extern void pixel8_touch_init(void);     /* Pixel 8 touch (Goodix on SPI20), boot-arg p8touch=1 */
+ extern void sweet_usb_probe(void);
+ extern void sweet_g7touch_init(void);
+ extern void g7_gpu_init(void);
+@@ -1053,6 +1054,7 @@ sweet_ufs_init(void)
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	pixel8_keys_init();
++	pixel8_touch_init();
+ 	sweet_usb_probe();
+ 	sweet_g7touch_init();
+ 	g7_gpu_init();          /* G7 Adreno 630, off unless g7gpu=N */
