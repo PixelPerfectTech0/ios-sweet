@@ -12,10 +12,10 @@ index 864119c..3d09213 100644
  bsd/dev/mem.c				standard
 diff --git a/bsd/dev/pixel8_keys.c b/bsd/dev/pixel8_keys.c
 new file mode 100755
-index 0000000..6a04510
+index 0000000..19771cc
 --- /dev/null
 +++ b/bsd/dev/pixel8_keys.c
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,207 @@
 +/*
 + * Pixel 8 (shiba) buttons: power, volume up, volume down.
 + *
@@ -46,6 +46,9 @@ index 0000000..6a04510
 +#include <sys/systm.h>
 +#include <kern/thread.h>
 +#include <kern/clock.h>
++#include <kern/sched_prim.h>            /* assert_wait_deadline, thread_block */
++#include <machine/machine_routines.h>
++#include <mach/mach_time.h>
 +#include <pexpert/pexpert.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -66,6 +69,7 @@ index 0000000..6a04510
 +#define REBOOT_MODE_FASTBOOT_SCREEN 0xfcu   /* "bootloader" */
 +#define SMC_PMU_SEC_REG     0x82000504u
 +#define PSCI_SYSTEM_RESET   0x84000009u
++#define PSCI_SYSTEM_RESET2  0xc4000012u  /* type 0 = warm */
 +
 +/*
 + * One poll: raw DAT values in, key changes out (through report()).
@@ -158,6 +162,8 @@ index 0000000..6a04510
 +	uint64_t r = p8k_smc(SMC_PMU_SEC_REG, PMU_ALIVE_PA + PMU_REBOOT_CMD, 1, REBOOT_MODE_FASTBOOT_SCREEN);
 +	printf("P8 KEYS: boot mode write -> %#llx\n", r);
 +	delay(200 * 1000);      /* let the console log thread see the lines */
++	/* warm reset keeps the boot mode (a cold PSCI reset lost it: Android started) */
++	(void)p8k_smc(PSCI_SYSTEM_RESET2, 0, 0, 0);
 +	(void)p8k_smc(PSCI_SYSTEM_RESET, 0, 0, 0);
 +	for (;;) {
 +		__asm__ volatile ("wfe");
