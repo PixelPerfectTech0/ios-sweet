@@ -1,0 +1,28 @@
+Pixel 8 SMP: on every core, switch off the firmware's per-core interrupts
+(physical timer PPI 30 and others) before enabling the virtual timer and SGI1.
+With cpus=4 userland ran but SpringBoard stalled and launchd reported
+"resource violation ... CPU wakes"; a level-asserted timer left enabled on
+cores 1-3 would storm sleh_irq.
+
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -175,6 +175,18 @@
+ 	for (unsigned int i = 0; i < 32; i += 4) {
+ 		gicr_write32(GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
+ 	}
++	/*
++	 * Pixel 8: cores started with PSCI CPU_ON keep the firmware's per-core
++	 * interrupts on, among them the physical timer (PPI 30), which stays
++	 * asserted and would storm sleh_irq on cores 1-3. Turn every SGI/PPI and
++	 * the physical timer off first, then enable only ours.
++	 */
++	__builtin_arm_wsr64("CNTP_CTL_EL0", 0);
++	__builtin_arm_isb(ISB_SY);
++	gicr_write32(0x10180 /* GICR_ICENABLER0 */, 0xFFFFFFFF);
++	while (gicr_read32(0x0 /* GICR_CTLR */) & 0x8 /* RWP */) {
++		;
++	}
+ 	gicr_write32(GICR_ISENABLER0, (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI));
+ #else
+ 	// Configure timers and legacy FIQ to be group 0
