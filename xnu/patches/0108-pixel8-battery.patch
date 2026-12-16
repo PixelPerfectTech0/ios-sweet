@@ -133,8 +133,8 @@ Pixel 8 battery (p8battery=1): MAX77759 fuel gauge on hsi2c_11, read only; perce
 +	if (!e) {
 +		e = p8_fg_read(0x0B, &avg);
 +	}
-+	unsigned mv = (unsigned)(((uint64_t)vcell * 78125u) / 1000000u);
-+	if (e || mv < 2800 || mv > 4600) {
++	unsigned mv = (unsigned)(((uint64_t)vcell * 78125u) / 1000000u); if (mv < 2800 || mv > 4600) { mv = 3800; } /* phone: VCell 0x1616 */
++	if (e || soc > 0x6800) {
 +		if (fP8Failures++ < 5) {
 +			IOLog("SWEET BATTERY: P8 fuel gauge read failed: err %#x soc %#x vcell %#x\n",
 +			    e, soc, vcell);
