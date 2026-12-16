@@ -1,0 +1,104 @@
+Pixel 8: extra cores enter sweet_secondary_entry at EL2 (ABL runs the kernel at EL2).
+Set VPIDR/VMPIDR_EL2 (UNKNOWN on a fresh core; EL1 MPIDR reads return VMPIDR, and the
+reset vector finds the CPU's data by MPIDR), CPTR_EL2 RES1 bits, HSTR_EL2, as the shim does
+for the boot core. Add a per-core breadcrumb (sweet_smp_trace) and show it, the
+initCPU flag and the SGI state in the startup-timeout panic.
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -25,6 +25,19 @@
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+ static uint32_t sweet_cpus_registered;
+ 
++/* Pixel 8 bring-up trace: sweet_secondary_entry stores (stage << 4 | CurrentEL) per
++ * core (MPIDR Aff1) with the MMU and caches off. 0x18 = entered at EL2, 0x24 = EL1 path.
++ * Whole cache lines of its own, never written by the boot CPU. */
++extern "C" { uint32_t sweet_smp_trace[32] __attribute__((aligned(128))); }
++static uint32_t
++sweet_smp_trace_read(uint32_t mpidr)
++{
++	uint32_t *p = &sweet_smp_trace[(mpidr >> 8) & 0xf];
++	__asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
++	__builtin_arm_dsb(DSB_SY);
++	return *(volatile uint32_t *)p;
++}
++
+ /* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
+ static int32_t
+ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+@@ -161,7 +174,11 @@
+ 			if (mach_absolute_time() > deadline) {
+ 				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
+ 				    i, topology->cpus[i].phys_id);
+-				panic("SWEET CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI)", i);
++				panic("SWEET CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI) "
++				    "trace=0x%x init=%u sgi=%u", i,
++				    sweet_smp_trace_read(topology->cpus[i].phys_id),
++				    __atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE),
++				    (unsigned)sweet_cpu_signal_is_enabled(i));
+ 			}
+ 			IOSleep(1);
+ 		}
+@@ -241,6 +258,7 @@
+ 	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
+ 	IOLog("SWEET CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
+ 	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
++	(void)sweet_smp_trace_read(cpu->phys_id); /* drop any stale line before the core writes */
+ 	__builtin_arm_dsb(DSB_SY);
+ 	int32_t rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
+ 	IOLog("SWEET CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -289,6 +289,15 @@
+ 	.globl EXT(sweet_secondary_entry)
+ LEXT(sweet_secondary_entry)
+ 	msr		DAIFSet, #0xf
++	/* Trace (x2 = core, x3 = sweet_smp_trace PA): stage 1 | entry EL. */
++	mrs		x2, MPIDR_EL1
++	ubfx	x2, x2, #8, #4
++	adrp	x3, EXT(sweet_smp_trace)@page
++	add		x3, x3, EXT(sweet_smp_trace)@pageoff
++	mrs		x4, CurrentEL
++	orr		x4, x4, #0x10
++	str		w4, [x3, x2, lsl #2]
++	dsb		sy
+ 	mrs		x1, CurrentEL
+ 	cmp		x1, #0x4
+ 	b.eq	Lsweet_secondary_el1
+@@ -301,15 +310,25 @@
+ 	mov		x1, #(1 << 31)
+ 	msr		HCR_EL2, x1
+ 	msr		VTTBR_EL2, xzr
+-	msr		CPTR_EL2, xzr
++	/* CPTR_EL2 RES1 bits set (13:12, 9:0), FP/SIMD not trapped. */
++	mov		x1, #0x33ff
++	msr		CPTR_EL2, x1
++	msr		HSTR_EL2, xzr
+ 	msr		MDCR_EL2, xzr
+ 	mov		x1, #3
+ 	msr		CNTHCTL_EL2, x1
+ 	msr		CNTVOFF_EL2, xzr
++	/* A fresh core's VPIDR/VMPIDR_EL2 are UNKNOWN; EL1 reads of MIDR/MPIDR
++	 * return them, and reset_vector picks this CPU's data by MPIDR. */
++	mrs		x1, MIDR_EL1
++	msr		VPIDR_EL2, x1
++	mrs		x1, MPIDR_EL1
++	msr		VMPIDR_EL2, x1
+ 	/* Permit ICC_SRE_EL1 and GIC CPU interface system-register access. */
+ 	mrs		x1, ICC_SRE_EL2
+ 	orr		x1, x1, #1
+ 	orr		x1, x1, #8
++	orr		x1, x1, #6			// DFB | DIB, as the shim sets them
+ 	msr		ICC_SRE_EL2, x1
+ 	/* Known Armv8 SCTLR RES1 bits, M/C/I off, little endian. */
+ 	MOV64	x1, 0x30d00800
+@@ -324,6 +343,10 @@
+ Lsweet_secondary_bad_el:
+ 	b		.
+ Lsweet_secondary_el1:
++	mrs		x4, CurrentEL
++	orr		x4, x4, #0x20
++	str		w4, [x3, x2, lsl #2]
++	dsb		sy
+ 	/* x0 is deliberately unused; reset_vector selects CPU data by MPIDR. */
+ 	msr		SPSel, #1
+ 	b		EXT(LowResetVectorBase)
