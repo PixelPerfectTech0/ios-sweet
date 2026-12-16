@@ -84,7 +84,7 @@ Pixel 8 battery (p8battery=1): MAX77759 fuel gauge on hsi2c_11, read only; perce
 +	uint32_t ctl = p8_rd(0x00), fs1 = p8_rd(0x60), usicon = p8_rd(0xc4), conf = p8_rd(0x40);
 +	IOLog("SWEET BATTERY: P8 I2C11 usi=%#x ctl=%#x conf=%#x fs1=%#x usicon=%#x\n",
 +	    usi, ctl, conf, fs1, usicon);
-+	if ((usi & 7u) != 4u || (ctl & 9u) != 9u || fs1 == 0 || (usicon & 1u)) {
++	if ((usi & 7u) != 4u || !(ctl & 8u) || fs1 == 0 || (usicon & 1u)) {
 +		return false;
 +	}
 +	if (!(conf & (1u << 31))) {
