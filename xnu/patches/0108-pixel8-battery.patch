@@ -1,0 +1,194 @@
+Pixel 8 battery (p8battery=1): MAX77759 fuel gauge on hsi2c_11, read only; percent, volts, current, charging.
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -19,6 +19,94 @@
+ extern "C" int sweet_spmi_pon_shutdown(void);
+ #include <IOKit/IOPlatformExpert.h>   /* PE_halt_restart */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++
++/*
++ * Pixel 8 (p8battery=1): Maxim MAX77759 fuel gauge at I2C address 0x36 on hsi2c_11
++ * (Samsung exynos5 HSI2C at 0x10CB0000, USI mode at sysreg 0x10C21000 + 0x0c = 4).
++ * Read only, and only if the bootloader left the controller in I2C master mode with
++ * its timing set: this driver never touches clocks, pins or timing.
++ * FG registers (16-bit LE): RepSOC 0x06 (1/256 %), AvgCurrent 0x0B (0.3125 mA with
++ * the 5 mOhm sense resistor, positive = into the battery), VCell 0x1A (78.125 uV),
++ * DevName 0x21.
++ */
++#define P8_I2C11_PA     0x10CB0000u
++#define P8_SYSREG_PA    0x10C21000u
++#define P8_FG_ADDR      0x36u
++static vm_offset_t p8_i2c, p8_sysreg;
++static inline uint32_t p8_rd(unsigned off) { return *(volatile uint32_t *)(p8_i2c + off); }
++static inline void p8_wr(unsigned off, uint32_t v) { *(volatile uint32_t *)(p8_i2c + off) = v; }
++
++/* One auto-mode HSI2C message (Linux i2c-exynos5, exynos7 variant). 0 = ok. */
++static uint32_t
++p8_i2c_msg(bool read, uint8_t *buf, unsigned len, bool stop)
++{
++	p8_wr(0x24, p8_rd(0x24));                       /* INT_STATUS: clear */
++	uint32_t ctl = p8_rd(0x00) & ~((1u << 6) | (1u << 7));
++	ctl |= read ? (1u << 6) : (1u << 7);            /* RXCHON / TXCHON */
++	p8_wr(0x70, P8_FG_ADDR << 10);                  /* ADDR */
++	p8_wr(0x04, 3u | (1u << 4) | (1u << 16));       /* FIFO_CTL: RX/TX on, levels 1 */
++	p8_wr(0x00, ctl);
++	uint32_t ac = len | (read ? (1u << 16) : 0) | (stop ? (1u << 17) : 0);
++	p8_wr(0x44, ac);                                /* AUTO_CONF */
++	p8_wr(0x44, ac | (1u << 31));                   /* MASTER_RUN */
++	if (!read) {
++		for (unsigned i = 0; i < len; i++) {
++			p8_wr(0x34, buf[i]);            /* TX_DATA */
++		}
++	}
++	uint64_t deadline;
++	nanoseconds_to_deadline(20 * NSEC_PER_MSEC, &deadline);
++	unsigned got = 0;
++	for (;;) {
++		uint32_t st = p8_rd(0x24);
++		if (read) {
++			while (got < len && ((p8_rd(0x30) >> 16) & 0x7f)) {
++				buf[got++] = (uint8_t)p8_rd(0x38);
++			}
++		}
++		if (st & (0xfu << 8)) {                 /* abort / no ack / no device / timeout */
++			return st;
++		}
++		if ((st & (1u << 7)) && (!read || got == len)) {
++			return 0;
++		}
++		if (mach_absolute_time() > deadline) {
++			return 0xdead0000u | st;
++		}
++	}
++}
++
++static uint32_t
++p8_fg_read(uint8_t reg, uint16_t *v)
++{
++	uint8_t b[2] = { reg, 0 };
++	uint32_t e = p8_i2c_msg(false, b, 1, false);
++	if (!e) {
++		e = p8_i2c_msg(true, b, 2, true);
++	}
++	*v = (uint16_t)(b[0] | (b[1] << 8));
++	return e;
++}
++
++/* The controller as the bootloader left it: usable for us? (logs why not) */
++static bool
++p8_i2c_ready(void)
++{
++	uint32_t usi = *(volatile uint32_t *)(p8_sysreg + 0x0c);
++	uint32_t ctl = p8_rd(0x00), fs1 = p8_rd(0x60), usicon = p8_rd(0xc4), conf = p8_rd(0x40);
++	IOLog("SWEET BATTERY: P8 I2C11 usi=%#x ctl=%#x conf=%#x fs1=%#x usicon=%#x\n",
++	    usi, ctl, conf, fs1, usicon);
++	if ((usi & 7u) != 4u || (ctl & 9u) != 9u || fs1 == 0 || (usicon & 1u)) {
++		return false;
++	}
++	if (!(conf & (1u << 31))) {
++		p8_wr(0x40, conf | (1u << 31));         /* CONF: auto mode */
++	}
++	p8_wr(0x20, (1u << 7) | (0xfu << 8));           /* INT_ENABLE: done + errors */
++	return true;
++}
+ 
+ /*
+  * G7 shut down and restart. Without a PE_halt_restart hook XNU printed "CPU halted" and spun, and the phone was reset
+@@ -103,6 +191,10 @@
+ 	unsigned fG7Failures;
+ 	int fLastG7Adapter;
+ 	bool pollG7(void);
++	bool fP8, fP8Published;                 /* p8battery=1: Pixel 8 MAX77759 FG */
++	int fLastP8Percent, fLastP8Charging;
++	unsigned fP8Failures;
++	bool pollP8(void);
+ 	void publishG7Adapter(bool external);
+ 	int fLastMode;
+ 	void putNumber(const char *key, UInt32 value);
+@@ -130,6 +222,9 @@
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = false;
+ 	fG7 = fG7Published = false;
++	fP8 = fP8Published = false;
++	fLastP8Percent = fLastP8Charging = -1;
++	fP8Failures = 0;
+ 	fLastG7Percent = fLastG7State = fLastG7Usb = -1;
+ 	fG7Failures = 0;
+ 	fLastG7Adapter = -1;
+@@ -473,9 +568,58 @@
+ 	return true;
+ }
+ 
++/* Pixel 8 (p8battery=1): fuel gauge. Returns false if unreadable. */
++bool
++SweetBattery::pollP8(void)
++{
++	uint16_t soc = 0, vcell = 0, avg = 0;
++	uint32_t e = p8_fg_read(0x06, &soc);
++	if (!e) {
++		e = p8_fg_read(0x1A, &vcell);
++	}
++	if (!e) {
++		e = p8_fg_read(0x0B, &avg);
++	}
++	unsigned mv = (unsigned)(((uint64_t)vcell * 78125u) / 1000000u);
++	if (e || mv < 2800 || mv > 4600) {
++		if (fP8Failures++ < 5) {
++			IOLog("SWEET BATTERY: P8 fuel gauge read failed: err %#x soc %#x vcell %#x\n",
++			    e, soc, vcell);
++		}
++		return false;
++	}
++	unsigned percent = ((unsigned)soc + 128u) / 256u;
++	if (percent > 100) {
++		percent = 100;
++	}
++	if (percent < 1) {
++		percent = 1;
++	}
++	int ma = (int)(int16_t)avg * 5 / 16;            /* 0.3125 mA a step */
++	bool charging = ma > 20;
++	/* No charger read yet: "plugged in" = current flowing in, or full and not draining. */
++	bool external = charging || (percent >= 99 && ma > -20);
++	bool full = external && !charging;
++	publish(full ? 100 : percent, mv, ma, external, external, charging, full, true, true);
++	if (fLastP8Percent != (int)percent || fLastP8Charging != (int)charging) {
++		IOLog("SWEET BATTERY: P8 %u%% %umV %dmA charging=%d\n", percent, mv, ma, charging);
++		fLastP8Percent = (int)percent;
++		fLastP8Charging = (int)charging;
++	}
++	return true;
++}
++
+ void
+ SweetBattery::poll(void)
+ {
++	if (fP8) {
++		if (pollP8()) {
++			fP8Published = true;
++		} else if (!fP8Published) {
++			publish(50, 3800, 0, true, true, false, false, false, false);
++		}
++		return;
++	}
+ 	if (fG7) {
+ 		if (pollG7()) {
+ 			fG7Published = true;
+@@ -545,6 +689,15 @@
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = (real == 1 || real == 2) && sweet_spmi_init() == 0;
+ 	fG7 = fReal && real == 2;
++	int p8 = 0;
++	(void)PE_parse_boot_argn("p8battery", &p8, sizeof(p8));
++	if (p8 == 1 && !fReal) {
++		p8_i2c = ml_io_map(P8_I2C11_PA, 0x1000);
++		p8_sysreg = ml_io_map(P8_SYSREG_PA, 0x1000);
++		fP8 = p8_i2c && p8_sysreg && p8_i2c_ready();
++		fReal = fP8;
++		IOLog("SWEET BATTERY: p8battery=1, fuel gauge bus %s\n", fP8 ? "ready" : "NOT ready");
++	}
+ 	IOLog("SWEET BATTERY: sweetbattery=%d, SPMI %s, G7 mode %s\n", real,
+ 	    fReal ? "ready" : "not ready", fG7 ? "on" : "off");
+ 	if (fG7 && PE_halt_restart == NULL) {
