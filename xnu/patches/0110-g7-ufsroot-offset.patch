@@ -1,0 +1,28 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index c8acfaf..4f7baa1 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -350,6 +350,23 @@ ufs_find_partition(const char *want)
+ 		}
+ 		su.first_block = first;
+ 		su.nblocks = last - first + 1;
++		{
++			/*
++			 * ufsroot_off=N: the iOS volume starts N MiB into the partition.
++			 * G7 dual boot: Android's /data fills the front of userdata.
++			 */
++			uint32_t off_mib = 0;
++			if (PE_parse_boot_argn("ufsroot_off", &off_mib, sizeof(off_mib)) && off_mib) {
++				uint64_t off = (uint64_t)off_mib * ((1024 * 1024) / UFS_BLOCK);
++				if (off >= su.nblocks) {
++					printf("SWEET UFS: ufsroot_off=%u MiB is past the end\n", off_mib);
++					return ENXIO;
++				}
++				su.first_block += off;
++				su.nblocks -= off;
++				printf("SWEET UFS: ufsroot_off=%u MiB\n", off_mib);
++			}
++		}
+ 		return 0;
+ 	}
+ 	printf("SWEET UFS: no GPT partition named \"%s\"\n", want);
