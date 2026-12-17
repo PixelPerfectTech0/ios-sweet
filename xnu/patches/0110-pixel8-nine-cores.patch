@@ -1,0 +1,75 @@
+Pixel 8: all nine cores. Raise SWEET_SMP_MAX_CPUS to 9, accept MPIDR 0x800 (X3),
+and with p8pump=1 re-arm the DECON0 frame trigger from a kernel thread every
+16 ms (the shim used to park core 8 for that).
+
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -23,7 +23,9 @@
+  * CPU_ON; the scheduler does not know the A76s are faster (no AMP/P-E
+  * clusters yet).
+  */
+-#define SWEET_SMP_MAX_CPUS         8
++/* Pixel 8: all nine cores (4 A510, 4 A715, X3), with p8pump=1 the screen trigger
++ * is re-armed by the kernel instead of the shim parking core 8. */
++#define SWEET_SMP_MAX_CPUS         9
+ 
+ #define ARM_ARCH_TIMER
+ #define __ARM_ARCH__              8
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -87,7 +87,7 @@
+ 		return false;
+ 	}
+ 	/* MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A76 */
+-	if (cpu->phys_id > 0x700 || (cpu->phys_id & 0xff) != 0 ||
++	if (cpu->phys_id > 0x800 || (cpu->phys_id & 0xff) != 0 ||
+ 	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
+ 		panic("SWEET CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+@@ -134,12 +134,44 @@
+ 	return true;
+ }
+ 
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * Pixel 8 (p8pump=1): the OLED runs in command mode and shows a new frame only
++ * when DECON0's trigger is re-armed. The shim did that from core 8; with all
++ * nine cores in the kernel, a kernel thread does it every 16 ms instead.
++ */
++static void
++sweet_p8_pump(void *arg __unused, wait_result_t result __unused)
++{
++	volatile uint32_t *decon = (volatile uint32_t *)ml_io_map(0x19470000, 0x1000);
++	if (decon == NULL) {
++		IOLog("SWEET CPU: p8pump: cannot map DECON0\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	IOLog("SWEET CPU: p8pump: screen trigger re-armed by the kernel\n");
++	for (;;) {
++		__builtin_arm_dsb(DSB_SY);
++		decon[0x30 / 4] = (decon[0x30 / 4] & ~(1u << 4)) | 1u;  /* TRIG_CON: HW trigger on */
++		decon[0x50 / 4] = (1u << 31) | 0x3fff;                   /* SHD_REG_UP_REQ */
++		IOSleep(16);
++	}
++}
++
+ /* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
+ void
+ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ {
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	uint32_t requested = 1;
++	uint32_t p8pump = 0;
++	if (PE_parse_boot_argn("p8pump", &p8pump, sizeof(p8pump)) && p8pump) {
++		thread_t pump;
++		if (kernel_thread_start(sweet_p8_pump, NULL, &pump) == KERN_SUCCESS) {
++			thread_deallocate(pump);
++		}
++	}
+ 	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
+ 	IOLog("SWEET CPU: requested=%u selected=%u (limit=%u)\n",
+ 	    requested, topology->num_cpus, SWEET_SMP_MAX_CPUS);
