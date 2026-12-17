@@ -1,0 +1,16 @@
+Pixel 8: MAX_CPUS 8 -> 10. With cpus=9 the topology parser wrote cpus[8] past
+topology_cpu_array[MAX_CPUS] (the assert is compiled out) and the kernel died
+before its console came up.
+
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -101,7 +101,7 @@
+ #include <pexpert/arm64/SWEET.h>
+ 
+ #define MAX_L2_CLINE                   6
+-#define MAX_CPUS                       8
++#define MAX_CPUS                       10 /* Pixel 8 has nine cores (SWEET_SMP_MAX_CPUS 9) */
+ #define MAX_CPU_CLUSTERS               1
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
