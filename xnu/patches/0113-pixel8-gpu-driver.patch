@@ -1281,8 +1281,8 @@ new file mode 100644
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
 +#define P8GPU_REGS_PA   0x1F000000UL
-+#define P8GPU_REGS_SIZE 0x480000UL
-+#define P8GPU_POOL_SIZE 0x400000u       /* firmware sections + page tables + job memory */
++#define P8GPU_REGS_SIZE 0xA0000UL      /* up to doorbell 1 (0x90000): a smaller io map (5 MiB panicked in kmem_alloc) */
++#define P8GPU_POOL_SIZE 0x200000u       /* firmware sections (~1.2 MiB) + page tables + job memory */
 +#define P8GPU_TEST_W    256u
 +#define P8GPU_TEST_H    256u
 +
@@ -1320,7 +1320,7 @@ new file mode 100644
 +	}
 +	uintptr_t g = ml_io_map(P8GPU_REGS_PA, P8GPU_REGS_SIZE);
 +	uintptr_t fw = ml_io_map(fw_pa & ~0x3fffULL, (fw_len + (fw_pa & 0x3fff) + 0x3fff) & ~0x3fffULL) + (fw_pa & 0x3fff);
-+	uintptr_t pool = ml_io_map(pool_pa, P8GPU_POOL_SIZE + 0x100000);
++	uintptr_t pool = ml_io_map(pool_pa, P8GPU_POOL_SIZE + 0x40000);
 +	uint32_t id = *(volatile uint32_t *)g, shaders = *(volatile uint32_t *)(g + 0x100);
 +	printf("P8GPU: GPU_ID %#x shaders %#x fw %#llx len %#llx pool %#llx\n", id, shaders, fw_pa, fw_len, pool_pa);
 +	if ((id >> 16) != 0xB8A2) {
